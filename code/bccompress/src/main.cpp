@@ -1,8 +1,9 @@
 /*
-    bccompress workbench — file → TextureEncoder → sampleable VkImage → quad.
+    bccompress workbench — compare BC encode variants in a gpujpeg-style grid.
 
-    Milestone 1: CPU BC encode (mango TextureCompression) on screen.
-    Compute BC1 is stubbed; same API will light up when the backend lands.
+    Default: encode original + CPU + compute efforts, blit grid, print PSNR table.
+    --bench: single encode metrics/CSV then quit.
+    --single: old one-tile A/B view (1/2/3).
 */
 #define MANGO_IMPLEMENT_MAIN
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <mango/vulkan/compiler.hpp>
 
 #include "texture_encoder.hpp"
+#include "quality.hpp"
 
 using namespace mango;
 using namespace mango::image;
@@ -31,126 +33,280 @@ namespace
     {
         std::string filename;
         std::string format = "bc1";
+        std::string backend = "auto"; // for --bench / --single
         int effort = 1;
         bool list = false;
+        bool bench = false;
+        bool single = false;
         bool validate = false;
     };
 
-    std::pair<int, int> windowSizeForImage(int width, int height, int maxExtent = 1280)
+    void gridDims(int count, int& cols, int& rows)
     {
-        if (width <= 0 || height <= 0)
-            return { 640, 480 };
+        count = std::max(1, count);
+        cols = int(std::ceil(std::sqrt(double(count))));
+        rows = (count + cols - 1) / cols;
+    }
 
-        const float aspect = float(width) / float(height);
+    // Megapixels/sec from encode wall time (encode_ms only).
+    double encodeMPixPerSec(u32 width, u32 height, double encode_ms)
+    {
+        if (encode_ms <= 0.0)
+            return 0.0;
+        return (double(width) * double(height) * 1e-3) / encode_ms;
+    }
+
+    std::pair<int, int> windowSizeForGrid(int imageW, int imageH, int cols, int rows, int maxExtent = 1600)
+    {
+        cols = std::max(1, cols);
+        rows = std::max(1, rows);
+        const float aspect = float(imageW * cols) / float(imageH * rows);
         int outW;
         int outH;
-        if (width >= height)
+        if (aspect >= 1.0f)
         {
-            outW = std::min(width, maxExtent);
+            outW = maxExtent;
             outH = int(std::lround(float(outW) / aspect));
         }
         else
         {
-            outH = std::min(height, maxExtent);
+            outH = maxExtent;
             outW = int(std::lround(float(outH) * aspect));
         }
-        return { std::max(outW, 64), std::max(outH, 64) };
+        return { std::max(outW, 320), std::max(outH, 240) };
     }
 
-    void aspectFitViewport(VkExtent2D extent, int imageWidth, int imageHeight,
-                           VkViewport& viewport, VkRect2D& scissor)
+    void imageBarrier(VkCommandBuffer cmd, VkImage image,
+                      VkImageLayout oldLayout, VkImageLayout newLayout,
+                      VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                      VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage)
     {
-        const float imageAspect = float(imageWidth) / float(imageHeight);
-        const float windowAspect = float(extent.width) / float(extent.height);
-
-        float vpW = float(extent.width);
-        float vpH = float(extent.height);
-        float vpX = 0.0f;
-        float vpY = 0.0f;
-
-        if (windowAspect > imageAspect)
+        VkImageMemoryBarrier barrier
         {
-            vpW = float(extent.height) * imageAspect;
-            vpX = (float(extent.width) - vpW) * 0.5f;
-        }
-        else if (windowAspect < imageAspect)
-        {
-            vpH = float(extent.width) / imageAspect;
-            vpY = (float(extent.height) - vpH) * 0.5f;
-        }
-
-        viewport = { vpX, vpY, vpW, vpH, 0.0f, 1.0f };
-        scissor =
-        {
-            .offset = { int32_t(std::floor(vpX)), int32_t(std::floor(vpY)) },
-            .extent =
-            {
-                u32(std::max(1.0f, std::ceil(vpW))),
-                u32(std::max(1.0f, std::ceil(vpH))),
-            },
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = srcAccess,
+            .dstAccessMask = dstAccess,
+            .oldLayout = oldLayout,
+            .newLayout = newLayout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         };
+        vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     }
 
-    static const char* g_vertexShader = R"(#version 450
-    layout(location = 0) in vec2 inPosition;
-    layout(location = 1) in vec2 inUV;
-    layout(location = 0) out vec2 fragUV;
-    void main()
+    void aspectFitRect(int cellX0, int cellY0, int cellX1, int cellY1,
+                       int imageW, int imageH, VkOffset3D& dstOff, VkExtent3D& dstExt)
     {
-        gl_Position = vec4(inPosition, 0.0, 1.0);
-        fragUV = inUV;
+        const int cellW = std::max(1, cellX1 - cellX0);
+        const int cellH = std::max(1, cellY1 - cellY0);
+        const float imageAspect = float(imageW) / float(imageH);
+        const float cellAspect = float(cellW) / float(cellH);
+        int w = cellW;
+        int h = cellH;
+        int x = cellX0;
+        int y = cellY0;
+        if (cellAspect > imageAspect)
+        {
+            w = int(std::lround(float(cellH) * imageAspect));
+            x = cellX0 + (cellW - w) / 2;
+        }
+        else if (cellAspect < imageAspect)
+        {
+            h = int(std::lround(float(cellW) / imageAspect));
+            y = cellY0 + (cellH - h) / 2;
+        }
+        dstOff = { x, y, 0 };
+        dstExt = { u32(std::max(w, 1)), u32(std::max(h, 1)), 1 };
     }
-)";
 
-    static const char* g_fragmentShader = R"(#version 450
-    layout(location = 0) in vec2 fragUV;
-    layout(location = 0) out vec4 outColor;
-    layout(binding = 0) uniform sampler2D uTexture;
-    layout(binding = 1) uniform ExposureBlock { float exposure; } uExposure;
-    void main()
+    // Tiny 5×7 glyphs for HUD labels burned into RGBA tiles (gpujpeg-style eyes + PSNR).
+    // Bits are rows of 5 pixels, MSB left. Covers digits, letters used in labels, punctuation.
+    u8 glyphRow(char c, int row)
     {
-        vec2 uv = vec2(fragUV.x, 1.0 - fragUV.y);
-        vec3 color = texture(uTexture, uv).rgb;
-        float e = uExposure.exposure;
-        if (e > 0.0)
-            color = vec3(1.0) - exp(-color * e);
-        outColor = vec4(color, 1.0);
+        // Compact subset: space 0-9 A-Z a-z . : + - _ /
+        static const u8 digits[10][7] = {
+            {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},
+            {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+            {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},
+            {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},
+            {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},
+            {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+            {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E},
+            {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+            {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},
+            {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
+        };
+        static const u8 upper[26][7] = {
+            {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+            {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},
+            {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},
+            {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},
+            {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},
+            {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},
+            {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},
+            {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},
+            {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},
+            {0x01,0x01,0x01,0x01,0x11,0x11,0x0E},
+            {0x11,0x12,0x14,0x18,0x14,0x12,0x11},
+            {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},
+            {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},
+            {0x11,0x19,0x15,0x13,0x11,0x11,0x11},
+            {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},
+            {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
+            {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},
+            {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},
+            {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},
+            {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},
+            {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},
+            {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
+            {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},
+            {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},
+            {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},
+            {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+        };
+        if (row < 0 || row > 6)
+            return 0;
+        if (c >= '0' && c <= '9')
+            return digits[c - '0'][row];
+        if (c >= 'A' && c <= 'Z')
+            return upper[c - 'A'][row];
+        if (c >= 'a' && c <= 'z')
+            return upper[c - 'a'][row];
+        if (c == '.')
+            return row == 6 ? 0x04 : 0;
+        if (c == ':')
+            return (row == 2 || row == 4) ? 0x04 : 0;
+        if (c == '+')
+            return (row == 2 || row == 3 || row == 4) ? ((row == 3) ? 0x1F : 0x04) : 0;
+        if (c == '-')
+            return row == 3 ? 0x0E : 0;
+        if (c == '_')
+            return row == 6 ? 0x1F : 0;
+        if (c == '/')
+            return u8(1 << (6 - row));
+        if (c == ' ')
+            return 0;
+        return (row == 0 || row == 6) ? 0x1F : 0x11; // unknown box
     }
-)";
 
-    struct Vertex
+    void drawLabelStrip(Surface& rgba, const std::string& text)
     {
-        float position[2];
-        float uv[2];
+        const int scale = 2;
+        const int glyphW = 5 * scale + 2;
+        const int stripH = 7 * scale + 8;
+        const int w = rgba.width;
+        const int h = std::min(stripH, rgba.height);
+        for (int y = 0; y < h; ++y)
+        {
+            u8* row = rgba.address(0, y);
+            for (int x = 0; x < w; ++x)
+            {
+                row[x * 4 + 0] = 12;
+                row[x * 4 + 1] = 14;
+                row[x * 4 + 2] = 20;
+                row[x * 4 + 3] = 255;
+            }
+        }
+
+        int pen = 4;
+        for (char ch : text)
+        {
+            if (pen + glyphW >= w)
+                break;
+            for (int gy = 0; gy < 7; ++gy)
+            {
+                const u8 bits = glyphRow(ch, gy);
+                for (int gx = 0; gx < 5; ++gx)
+                {
+                    if (((bits >> (4 - gx)) & 1) == 0)
+                        continue;
+                    for (int sy = 0; sy < scale; ++sy)
+                    {
+                        for (int sx = 0; sx < scale; ++sx)
+                        {
+                            const int x = pen + gx * scale + sx;
+                            const int y = 4 + gy * scale + sy;
+                            if (x < 0 || y < 0 || x >= w || y >= rgba.height)
+                                continue;
+                            u8* p = rgba.address(x, y);
+                            p[0] = 230; p[1] = 240; p[2] = 255; p[3] = 255;
+                        }
+                    }
+                }
+            }
+            pen += glyphW;
+        }
+    }
+
+    struct VariantSpec
+    {
+        std::string label;          // short tile label
+        EncodeBackend backend = EncodeBackend::None;
+        int effort = 0;
+        bool is_original = false;
     };
 
-    class WorkbenchWindow : public VulkanWindow
+    struct VariantSlot
+    {
+        std::string label;
+        EncodeReport report;
+        EncodedTexture display;     // RGBA for blit (decoded or source)
+        EncodedTexture diff;        // abs-diff x8 vs original
+        bool ready = false;
+        bool is_original = false;
+    };
+
+    std::string slotCaption(const VariantSlot& slot)
+    {
+        if (slot.is_original)
+            return slot.label;
+        if (!slot.report.quality_valid)
+            return fmt::format("{}  FAIL", slot.label);
+        const char* nohw = (slot.report.display == DisplayPath::CpuDecodeUpload) ? "  NOHW" : "";
+        if (std::isfinite(slot.report.psnr_db))
+            return fmt::format("{}  {:.2f}dB  {:.1}ms{}",
+                slot.label, slot.report.psnr_db, slot.report.encode_ms, nohw);
+        return fmt::format("{}  inf dB  {:.1}ms{}", slot.label, slot.report.encode_ms, nohw);
+    }
+
+    class GridWindow : public VulkanWindow
     {
         std::unique_ptr<Bitmap> m_source;
-        EncodeOptions m_options;
+        u32 m_compression = TextureCompression::BC1_UNORM;
         std::string m_title_extra;
+        bool m_bench = false;
+        bool m_single = false;
+        EncodeOptions m_single_options;
 
-        EncodedTexture m_encoded;
         TextureEncoder* m_encoder = nullptr;
-
-        VkShaderModule m_vertexShader = VK_NULL_HANDLE;
-        VkShaderModule m_fragmentShader = VK_NULL_HANDLE;
-        VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-        VkPipeline m_graphicsPipeline = VK_NULL_HANDLE;
-        VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
-        VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
-        VkDescriptorSet m_descriptorSet = VK_NULL_HANDLE;
-
-        VkBuffer m_vertexBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory m_vertexMemory = VK_NULL_HANDLE;
-        VkBuffer m_indexBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory m_indexMemory = VK_NULL_HANDLE;
-        VkBuffer m_exposureBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory m_exposureMemory = VK_NULL_HANDLE;
-        VkSampler m_sampler = VK_NULL_HANDLE;
-
-        float m_exposure = 0.0f;
+        std::vector<VariantSlot> m_slots;
+        int m_grid_cols = 1;
+        int m_grid_rows = 1;
+        int m_focus = -1;           // -1 = grid, else fullscreen slot
+        bool m_show_diff = false;
         bool m_ready = false;
+
+        // --single path resources
+        EncodedTexture m_encoded;
+        EncodedTexture m_original;
+        EncodedTexture m_diff;
+        VkShaderModule m_vs = VK_NULL_HANDLE;
+        VkShaderModule m_fs = VK_NULL_HANDLE;
+        VkPipelineLayout m_pipe_layout = VK_NULL_HANDLE;
+        VkPipeline m_pipeline = VK_NULL_HANDLE;
+        VkDescriptorSetLayout m_set_layout = VK_NULL_HANDLE;
+        VkDescriptorPool m_desc_pool = VK_NULL_HANDLE;
+        VkDescriptorSet m_desc_set = VK_NULL_HANDLE;
+        VkBuffer m_vbo = VK_NULL_HANDLE;
+        VkDeviceMemory m_vbo_mem = VK_NULL_HANDLE;
+        VkBuffer m_ibo = VK_NULL_HANDLE;
+        VkDeviceMemory m_ibo_mem = VK_NULL_HANDLE;
+        VkBuffer m_ubo = VK_NULL_HANDLE;
+        VkDeviceMemory m_ubo_mem = VK_NULL_HANDLE;
+        VkSampler m_sampler = VK_NULL_HANDLE;
+        float m_exposure = 0.0f;
 
         u32 findMemoryType(u32 typeBits, VkMemoryPropertyFlags props) const
         {
@@ -189,411 +345,592 @@ namespace
             vkBindBufferMemory(device(), buffer, memory, 0);
         }
 
-        void createShaders()
+        std::vector<VariantSpec> buildSpecs() const
         {
-            Compiler compiler;
-            Shader vs = compiler.compile(g_vertexShader, ShaderStage::Vertex);
-            Shader fs = compiler.compile(g_fragmentShader, ShaderStage::Fragment);
-            if (!vs || !fs)
+            std::vector<VariantSpec> specs;
+            specs.push_back({ "ORIG", EncodeBackend::None, 0, true });
+
+            const bool is_bc6h =
+                m_compression == TextureCompression::BC6H_UF16 ||
+                m_compression == TextureCompression::BC6H_SF16;
+            const bool is_bc7 = m_compression == TextureCompression::BC7_UNORM;
+            const bool skip_cpu_grid = is_bc6h || is_bc7;
+            const bool has_compute =
+                m_compression == TextureCompression::BC1_UNORM ||
+                m_compression == TextureCompression::BC1_UNORM_ALPHA ||
+                m_compression == TextureCompression::BC3_UNORM ||
+                m_compression == TextureCompression::BC4_UNORM ||
+                m_compression == TextureCompression::BC5_UNORM ||
+                is_bc6h || is_bc7;
+
+            // BC6H/BC7 CPU (DirectXTex) is minutes on large images — skip in grid.
+            if (!skip_cpu_grid)
+                specs.push_back({ "CPU", EncodeBackend::Cpu, 1, false });
+            if (has_compute)
             {
-                printLine(Print::Error, "Shader compilation failed.");
-                return;
+                specs.push_back({ "GPU e0", EncodeBackend::Compute, 0, false });
+                specs.push_back({ "GPU e1", EncodeBackend::Compute, 1, false });
+                specs.push_back({ "GPU e2", EncodeBackend::Compute, 2, false });
+                specs.push_back({ "GPU e3", EncodeBackend::Compute, 3, false });
             }
-            m_vertexShader = Compiler::createShaderModule(device(), vs);
-            m_fragmentShader = Compiler::createShaderModule(device(), fs);
+            return specs;
         }
 
-        void createGeometry()
+        bool uploadPreview(VariantSlot& slot, const Surface& rgba, const std::string& caption)
         {
-            const Vertex vertices[] =
-            {
-                { { -1.0f, -1.0f }, { 0.0f, 1.0f } },
-                { {  1.0f, -1.0f }, { 1.0f, 1.0f } },
-                { {  1.0f,  1.0f }, { 1.0f, 0.0f } },
-                { { -1.0f,  1.0f }, { 0.0f, 0.0f } },
-            };
-            const u16 indices[] = { 0, 1, 2, 2, 3, 0 };
-
-            createBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                m_vertexBuffer, m_vertexMemory);
-            createBuffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                m_indexBuffer, m_indexMemory);
-            createBuffer(sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                m_exposureBuffer, m_exposureMemory);
-
-            void* data = nullptr;
-            vkMapMemory(device(), m_vertexMemory, 0, sizeof(vertices), 0, &data);
-            std::memcpy(data, vertices, sizeof(vertices));
-            vkUnmapMemory(device(), m_vertexMemory);
-
-            vkMapMemory(device(), m_indexMemory, 0, sizeof(indices), 0, &data);
-            std::memcpy(data, indices, sizeof(indices));
-            vkUnmapMemory(device(), m_indexMemory);
-
-            vkMapMemory(device(), m_exposureMemory, 0, sizeof(float), 0, &data);
-            std::memcpy(data, &m_exposure, sizeof(float));
-            vkUnmapMemory(device(), m_exposureMemory);
+            Bitmap labeled(rgba.width, rgba.height,
+                Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+            toDisplayRgba8(rgba, labeled);
+            drawLabelStrip(labeled, caption);
+            return m_encoder->uploadRgbaSurface(slot.display, labeled);
         }
 
-        void createDescriptors()
+        void encodeGrid()
         {
-            VkDescriptorSetLayoutBinding bindings[2] =
-            {
-                { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-                { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-            };
-            VkDescriptorSetLayoutCreateInfo layoutInfo
-            {
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                .bindingCount = 2,
-                .pBindings = bindings,
-            };
-            vkCreateDescriptorSetLayout(device(), &layoutInfo, nullptr, &m_descriptorSetLayout);
+            const auto specs = buildSpecs();
+            m_slots.clear();
+            m_slots.resize(specs.size());
 
-            VkDescriptorPoolSize poolSizes[2] =
-            {
-                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
-                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-            };
-            VkDescriptorPoolCreateInfo poolInfo
-            {
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                .maxSets = 1,
-                .poolSizeCount = 2,
-                .pPoolSizes = poolSizes,
-            };
-            vkCreateDescriptorPool(device(), &poolInfo, nullptr, &m_descriptorPool);
+            printLine("");
+            printLine("encode_ms: CPU = mem→mem compress; GPU = VkImage→VkImage (no host R/W)");
+            printLine("{:<8} {:<8} {:>8} {:>10} {:>10} {:>10}",
+                "variant", "backend", "effort", "encode_ms", "PSNR_dB", "MP/s");
+            printLine("{:-<8} {:-<8} {:->8} {:->10} {:->10} {:->10}", "", "", "", "", "", "");
 
-            VkDescriptorSetAllocateInfo alloc
+            for (size_t i = 0; i < specs.size(); ++i)
             {
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                .descriptorPool = m_descriptorPool,
-                .descriptorSetCount = 1,
-                .pSetLayouts = &m_descriptorSetLayout,
-            };
-            vkAllocateDescriptorSets(device(), &alloc, &m_descriptorSet);
+                auto& slot = m_slots[i];
+                slot.label = specs[i].label;
+                slot.is_original = specs[i].is_original;
 
-            VkFormatProperties props {};
-            vkGetPhysicalDeviceFormatProperties(physicalDevice(), m_encoded.format, &props);
-            const bool linearOk =
-                (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
-
-            VkSamplerCreateInfo samplerInfo
-            {
-                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                .magFilter = linearOk ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-                .minFilter = linearOk ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .maxLod = 1.0f,
-            };
-            vkCreateSampler(device(), &samplerInfo, nullptr, &m_sampler);
-
-            VkDescriptorImageInfo imageInfo
-            {
-                .sampler = m_sampler,
-                .imageView = m_encoded.view,
-                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            };
-            VkDescriptorBufferInfo bufferInfo
-            {
-                .buffer = m_exposureBuffer,
-                .offset = 0,
-                .range = sizeof(float),
-            };
-            VkWriteDescriptorSet writes[2] =
-            {
+                if (specs[i].is_original)
                 {
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = m_descriptorSet,
-                    .dstBinding = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    .pImageInfo = &imageInfo,
-                },
+                    slot.ready = uploadPreview(slot, *m_source, "ORIG  source");
+                    printLine("{:<8} {:<8} {:>8} {:>10} {:>10} {:>10}",
+                        slot.label, "-", "-", "-", "ref", "-");
+                    continue;
+                }
+
+                EncodeOptions opt;
+                opt.compression = m_compression;
+                opt.backend = specs[i].backend;
+                opt.effort = specs[i].effort;
+
+                EncodedTexture encoded = m_encoder->encode(*m_source, opt);
+                slot.report = encoded.report;
+
+                if (!encoded.report.success || encoded.decoded_rgba.empty())
                 {
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = m_descriptorSet,
-                    .dstBinding = 1,
-                    .descriptorCount = 1,
-                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    .pBufferInfo = &bufferInfo,
-                },
-            };
-            vkUpdateDescriptorSets(device(), 2, writes, 0, nullptr);
+                    printLine("{:<8} {:<8} {:>8} {:>10} {:>10} {:>10}  {}",
+                        slot.label, backendName(opt.backend), opt.effort, "-", "-", "-",
+                        encoded.report.error.empty() ? "failed" : encoded.report.error);
+                    m_encoder->destroy(encoded);
+                    continue;
+                }
+
+                Bitmap decoded(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                std::memcpy(decoded.image, encoded.decoded_rgba.data(), encoded.decoded_rgba.size());
+
+                Bitmap refPreview(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                toDisplayRgba8(*m_source, refPreview);
+
+                Bitmap diffBmp(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
+
+                const std::string cap = slotCaption(slot);
+                slot.ready = uploadPreview(slot, decoded, cap);
+
+                EncodedTexture diffTex;
+                Bitmap diffLabeled(diffBmp.width, diffBmp.height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                diffLabeled.blit(0, 0, diffBmp);
+                drawLabelStrip(diffLabeled, fmt::format("DIFF  {}", slot.label));
+                if (m_encoder->uploadRgbaSurface(diffTex, diffLabeled))
+                    slot.diff = std::move(diffTex);
+
+                printLine("{:<8} {:<8} {:>8} {:>10.2f} {:>10.2f} {:>10.1f}",
+                    slot.label, slot.report.backend_name, slot.report.effort,
+                    slot.report.encode_ms, slot.report.psnr_db,
+                    encodeMPixPerSec(slot.report.width, slot.report.height, slot.report.encode_ms));
+
+                // CSV kept for chart dumps later — omit from console (distracts from result table)
+                // printLine("csv: {}", reportCsvLine(slot.report));
+                m_encoder->destroy(encoded);
+            }
+
+            gridDims(int(m_slots.size()), m_grid_cols, m_grid_rows);
+            printLine("");
+            printLine("Grid {}x{} — keys: 0=grid  1-{}=focus tile  D=diff  F=fullscreen  ESC=quit",
+                m_grid_cols, m_grid_rows, m_slots.size());
         }
 
-        void createPipeline()
+        void updateTitle()
         {
-            VkPipelineShaderStageCreateInfo stages[2] =
+            if (m_focus >= 0 && m_focus < int(m_slots.size()))
             {
-                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                  .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m_vertexShader, .pName = "main" },
-                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m_fragmentShader, .pName = "main" },
-            };
-
-            VkVertexInputBindingDescription binding { 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
-            VkVertexInputAttributeDescription attrs[2] =
+                setTitle(fmt::format("bccompress — {} | {}{}",
+                    m_title_extra, slotCaption(m_slots[size_t(m_focus)]),
+                    m_show_diff ? " [DIFF]" : ""));
+            }
+            else
             {
-                { 0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, position) },
-                { 1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv) },
-            };
-            VkPipelineVertexInputStateCreateInfo vertexInput
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                .vertexBindingDescriptionCount = 1,
-                .pVertexBindingDescriptions = &binding,
-                .vertexAttributeDescriptionCount = 2,
-                .pVertexAttributeDescriptions = attrs,
-            };
-            VkPipelineInputAssemblyStateCreateInfo inputAssembly
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-            };
-            VkPipelineViewportStateCreateInfo viewportState
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-                .viewportCount = 1,
-                .scissorCount = 1,
-            };
-            VkPipelineRasterizationStateCreateInfo raster
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                .polygonMode = VK_POLYGON_MODE_FILL,
-                .cullMode = VK_CULL_MODE_NONE,
-                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-                .lineWidth = 1.0f,
-            };
-            VkPipelineMultisampleStateCreateInfo multisample
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-            };
-            VkPipelineColorBlendAttachmentState blendAttachment
-            {
-                .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
-            };
-            VkPipelineColorBlendStateCreateInfo blend
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                .attachmentCount = 1,
-                .pAttachments = &blendAttachment,
-            };
-            VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-            VkPipelineDynamicStateCreateInfo dynamic
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                .dynamicStateCount = 2,
-                .pDynamicStates = dynamicStates,
-            };
-
-            VkPipelineLayoutCreateInfo layoutInfo
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                .setLayoutCount = 1,
-                .pSetLayouts = &m_descriptorSetLayout,
-            };
-            vkCreatePipelineLayout(device(), &layoutInfo, nullptr, &m_pipelineLayout);
-
-            VkFormat colorFormat = swapchain().getFormat();
-            VkPipelineRenderingCreateInfo rendering
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                .colorAttachmentCount = 1,
-                .pColorAttachmentFormats = &colorFormat,
-            };
-
-            VkGraphicsPipelineCreateInfo pipelineInfo
-            {
-                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-                .pNext = &rendering,
-                .stageCount = 2,
-                .pStages = stages,
-                .pVertexInputState = &vertexInput,
-                .pInputAssemblyState = &inputAssembly,
-                .pViewportState = &viewportState,
-                .pRasterizationState = &raster,
-                .pMultisampleState = &multisample,
-                .pColorBlendState = &blend,
-                .pDynamicState = &dynamic,
-                .layout = m_pipelineLayout,
-            };
-            vkCreateGraphicsPipelines(device(), VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &m_graphicsPipeline);
+                setTitle(fmt::format("bccompress — {} | {}x{} grid{}",
+                    m_title_extra, m_grid_cols, m_grid_rows,
+                    m_show_diff ? " [DIFF]" : ""));
+            }
         }
 
-        void destroyResources()
+        void recordSwapchainToDst(VkCommandBuffer cmd, VkImage swapchain)
         {
-            if (device() == VK_NULL_HANDLE)
+            imageBarrier(cmd, swapchain,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+            const VkClearColorValue black = {{ 0.05f, 0.05f, 0.07f, 1.0f }};
+            VkImageSubresourceRange range { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(cmd, swapchain, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        }
+
+        void recordSwapchainToPresent(VkCommandBuffer cmd, VkImage swapchain)
+        {
+            imageBarrier(cmd, swapchain,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        }
+
+        void blitTile(VkCommandBuffer cmd, EncodedTexture& tex, VkImage dst,
+                      int x0, int y0, int x1, int y1)
+        {
+            if (!tex.image)
                 return;
 
-            vkDeviceWaitIdle(device());
+            imageBarrier(cmd, tex.image,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-            if (m_graphicsPipeline) vkDestroyPipeline(device(), m_graphicsPipeline, nullptr);
-            if (m_pipelineLayout) vkDestroyPipelineLayout(device(), m_pipelineLayout, nullptr);
-            if (m_descriptorPool) vkDestroyDescriptorPool(device(), m_descriptorPool, nullptr);
-            if (m_descriptorSetLayout) vkDestroyDescriptorSetLayout(device(), m_descriptorSetLayout, nullptr);
-            if (m_sampler) vkDestroySampler(device(), m_sampler, nullptr);
-            if (m_vertexShader) vkDestroyShaderModule(device(), m_vertexShader, nullptr);
-            if (m_fragmentShader) vkDestroyShaderModule(device(), m_fragmentShader, nullptr);
+            VkOffset3D dstOff {};
+            VkExtent3D dstExt {};
+            aspectFitRect(x0, y0, x1, y1, int(tex.width), int(tex.height), dstOff, dstExt);
 
-            if (m_vertexBuffer) vkDestroyBuffer(device(), m_vertexBuffer, nullptr);
-            if (m_vertexMemory) vkFreeMemory(device(), m_vertexMemory, nullptr);
-            if (m_indexBuffer) vkDestroyBuffer(device(), m_indexBuffer, nullptr);
-            if (m_indexMemory) vkFreeMemory(device(), m_indexMemory, nullptr);
-            if (m_exposureBuffer) vkDestroyBuffer(device(), m_exposureBuffer, nullptr);
-            if (m_exposureMemory) vkFreeMemory(device(), m_exposureMemory, nullptr);
-
-            if (m_encoder)
-                m_encoder->destroy(m_encoded);
-
-            delete m_encoder;
-            m_encoder = nullptr;
-            m_ready = false;
-        }
-
-        void recordCommandBuffer(VkCommandBuffer commandBuffer, u32 imageIndex, VkExtent2D extent)
-        {
-            vkResetCommandBuffer(commandBuffer, 0);
-            VkCommandBufferBeginInfo begin { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            vkBeginCommandBuffer(commandBuffer, &begin);
-
-            swapchain().transitionImageToColorAttachment(commandBuffer, imageIndex);
-
-            VkRenderingAttachmentInfo colorAttachment
+            VkImageBlit region
             {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = swapchain().getImageView(imageIndex),
-                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = { .color = {{ 0.05f, 0.05f, 0.08f, 1.0f }} },
+                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .srcOffsets = { { 0, 0, 0 }, { int32_t(tex.width), int32_t(tex.height), 1 } },
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .dstOffsets = { dstOff, { dstOff.x + int32_t(dstExt.width), dstOff.y + int32_t(dstExt.height), 1 } },
             };
-            VkRenderingInfo renderingInfo
+            vkCmdBlitImage(cmd, tex.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+
+            imageBarrier(cmd, tex.image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+
+        bool presentGrid()
+        {
+            auto frame = beginDraw();
+            if (!frame)
+                return false;
+
+            VkCommandBuffer cmd = commandBuffer(frame.imageIndex());
+            vkResetCommandBuffer(cmd, 0);
+            VkCommandBufferBeginInfo begin
             {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                .renderArea = { .extent = extent },
-                .layerCount = 1,
-                .colorAttachmentCount = 1,
-                .pColorAttachments = &colorAttachment,
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             };
-            vkCmdBeginRendering(commandBuffer, &renderingInfo);
+            vkBeginCommandBuffer(cmd, &begin);
 
-            if (m_ready && m_graphicsPipeline)
+            const VkExtent2D extent = swapchain().getExtent();
+            recordSwapchainToDst(cmd, frame.image());
+
+            if (m_focus >= 0 && m_focus < int(m_slots.size()) && m_slots[size_t(m_focus)].ready)
             {
-                vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipeline);
-                VkViewport viewport {};
-                VkRect2D scissor {};
-                aspectFitViewport(extent, int(m_encoded.width), int(m_encoded.height), viewport, scissor);
-                vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-                vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-                vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    m_pipelineLayout, 0, 1, &m_descriptorSet, 0, nullptr);
-                VkBuffer vbs[] = { m_vertexBuffer };
-                VkDeviceSize offsets[] = { 0 };
-                vkCmdBindVertexBuffers(commandBuffer, 0, 1, vbs, offsets);
-                vkCmdBindIndexBuffer(commandBuffer, m_indexBuffer, 0, VK_INDEX_TYPE_UINT16);
-                vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
+                auto& slot = m_slots[size_t(m_focus)];
+                EncodedTexture& tex = (m_show_diff && slot.diff.image) ? slot.diff : slot.display;
+                blitTile(cmd, tex, frame.image(), 0, 0, int(extent.width), int(extent.height));
+            }
+            else
+            {
+                const int cell_w = std::max(1, int(extent.width) / std::max(1, m_grid_cols));
+                const int cell_h = std::max(1, int(extent.height) / std::max(1, m_grid_rows));
+                for (size_t i = 0; i < m_slots.size(); ++i)
+                {
+                    if (!m_slots[i].ready)
+                        continue;
+                    const int col = int(i) % m_grid_cols;
+                    const int row = int(i) / m_grid_cols;
+                    const int x0 = col * cell_w;
+                    const int y0 = row * cell_h;
+                    const int x1 = (col + 1 == m_grid_cols) ? int(extent.width) : x0 + cell_w;
+                    const int y1 = (row + 1 == m_grid_rows) ? int(extent.height) : y0 + cell_h;
+                    EncodedTexture& tex = (m_show_diff && m_slots[i].diff.image)
+                        ? m_slots[i].diff : m_slots[i].display;
+                    blitTile(cmd, tex, frame.image(), x0, y0, x1, y1);
+                }
             }
 
-            vkCmdEndRendering(commandBuffer);
-            swapchain().transitionImageToPresent(commandBuffer, imageIndex);
-            vkEndCommandBuffer(commandBuffer);
+            recordSwapchainToPresent(cmd, frame.image());
+            vkEndCommandBuffer(cmd);
+            frame.submitAndPresent(graphicsQueue(), cmd);
+            return true;
         }
 
-    public:
-        WorkbenchWindow(VulkanContext& context, int w, int h,
-                        std::unique_ptr<Bitmap> source, EncodeOptions options, std::string titleExtra)
-            : VulkanWindow(context, w, h, 0)
-            , m_source(std::move(source))
-            , m_options(options)
-            , m_title_extra(std::move(titleExtra))
+        // -------- --single (legacy A/B) --------
+        static const char* g_vs_src;
+        static const char* g_fs_src;
+
+        void setupSingle()
         {
-            if (m_options.compression == TextureCompression::BC6H_UF16 ||
-                m_options.compression == TextureCompression::BC6H_SF16)
-            {
-                m_exposure = 1.8f;
-            }
-        }
-
-        void onDeviceReady() override
-        {
-            printLine("Device format availability:");
-            for (const auto& cap : TextureEncoder::queryAll(physicalDevice()))
-            {
-                printLine("  {:5}  cpu={}  compute={}  sample={}  {}",
-                    cap.name,
-                    cap.encode_cpu ? "Y" : "n",
-                    cap.encode_compute ? "Y" : "n",
-                    cap.sample_gpu ? "Y" : "n",
-                    getString(cap.vk_format));
-            }
-
-            m_encoder = new TextureEncoder(physicalDevice(), device(), graphicsQueue(), commandPool());
-
-            printLine("Encoding {} ({} x {}) …",
-                formatName(m_options.compression), m_source->width, m_source->height);
-
-            m_encoded = m_encoder->encode(*m_source, m_options);
+            m_encoded = m_encoder->encode(*m_source, m_single_options);
             if (!m_encoded.report.success)
             {
                 printLine(Print::Error, "Encode failed: {}", m_encoded.report.error);
                 requestQuit();
                 return;
             }
+            printReport(m_encoded.report);
+            if (m_bench)
+            {
+                requestQuit();
+                return;
+            }
 
-            const auto& r = m_encoded.report;
-            printLine("Encode OK: backend={}  {:.2f} ms  blocks={} KB  display={}",
-                r.backend_name, r.encode_ms, r.block_bytes / 1024,
-                r.display == DisplayPath::CompressedSample ? "compressed-sample" : "cpu-decode-upload");
-            if (!r.warning.empty())
-                printLine(Print::Warning, "{}", r.warning);
+            {
+                Bitmap origPreview(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                toDisplayRgba8(*m_source, origPreview);
+                m_encoder->uploadRgbaSurface(m_original, origPreview);
+            }
+            if (!m_encoded.decoded_rgba.empty())
+            {
+                Bitmap decoded(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                std::memcpy(decoded.image, m_encoded.decoded_rgba.data(), m_encoded.decoded_rgba.size());
+                Bitmap refPreview(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                toDisplayRgba8(*m_source, refPreview);
+                Bitmap diffBmp(m_source->width, m_source->height,
+                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
+                m_encoder->uploadRgbaSurface(m_diff, diffBmp);
+            }
 
-            setTitle(fmt::format("bccompress — {} [{}] {}",
-                r.format_name, r.backend_name, m_title_extra));
+            Compiler compiler;
+            Shader vs = compiler.compile(g_vs_src, ShaderStage::Vertex);
+            Shader fs = compiler.compile(g_fs_src, ShaderStage::Fragment);
+            if (!vs || !fs)
+            {
+                printLine(Print::Error, "Shader compile failed");
+                requestQuit();
+                return;
+            }
+            m_vs = Compiler::createShaderModule(device(), vs);
+            m_fs = Compiler::createShaderModule(device(), fs);
 
-            createShaders();
-            createGeometry();
-            createDescriptors();
-            createPipeline();
+            struct Vertex { float p[2]; float uv[2]; };
+            const Vertex verts[] = {
+                {{-1,-1},{0,1}}, {{1,-1},{1,1}}, {{1,1},{1,0}}, {{-1,1},{0,0}},
+            };
+            const u16 idx[] = { 0,1,2, 2,3,0 };
+            createBuffer(sizeof(verts), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_vbo, m_vbo_mem);
+            createBuffer(sizeof(idx), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ibo, m_ibo_mem);
+            createBuffer(sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ubo, m_ubo_mem);
+            void* mapped = nullptr;
+            vkMapMemory(device(), m_vbo_mem, 0, sizeof(verts), 0, &mapped); std::memcpy(mapped, verts, sizeof(verts)); vkUnmapMemory(device(), m_vbo_mem);
+            vkMapMemory(device(), m_ibo_mem, 0, sizeof(idx), 0, &mapped); std::memcpy(mapped, idx, sizeof(idx)); vkUnmapMemory(device(), m_ibo_mem);
+            vkMapMemory(device(), m_ubo_mem, 0, sizeof(float), 0, &mapped); std::memcpy(mapped, &m_exposure, sizeof(float)); vkUnmapMemory(device(), m_ubo_mem);
+
+            VkDescriptorSetLayoutBinding bindings[2] = {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo lay { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings };
+            vkCreateDescriptorSetLayout(device(), &lay, nullptr, &m_set_layout);
+            VkDescriptorPoolSize sizes[2] = {
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+            };
+            VkDescriptorPoolCreateInfo pool { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes };
+            vkCreateDescriptorPool(device(), &pool, nullptr, &m_desc_pool);
+            VkDescriptorSetAllocateInfo ds { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = m_desc_pool, .descriptorSetCount = 1, .pSetLayouts = &m_set_layout };
+            vkAllocateDescriptorSets(device(), &ds, &m_desc_set);
+
+            VkSamplerCreateInfo samp {
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .maxLod = 1.0f,
+            };
+            vkCreateSampler(device(), &samp, nullptr, &m_sampler);
+
+            VkDescriptorImageInfo ii { .sampler = m_sampler, .imageView = m_encoded.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorBufferInfo bi { .buffer = m_ubo, .range = sizeof(float) };
+            VkWriteDescriptorSet writes[2] = {
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = m_desc_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = m_desc_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi},
+            };
+            vkUpdateDescriptorSets(device(), 2, writes, 0, nullptr);
+
+            VkPipelineLayoutCreateInfo pl { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &m_set_layout };
+            vkCreatePipelineLayout(device(), &pl, nullptr, &m_pipe_layout);
+
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m_vs, .pName = "main"},
+                {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m_fs, .pName = "main"},
+            };
+            VkVertexInputBindingDescription vb { 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
+            VkVertexInputAttributeDescription va[2] = {
+                {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
+                {1, 0, VK_FORMAT_R32G32_SFLOAT, 8},
+            };
+            VkPipelineVertexInputStateCreateInfo vi { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vb, .vertexAttributeDescriptionCount = 2, .pVertexAttributeDescriptions = va };
+            VkPipelineInputAssemblyStateCreateInfo ia { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+            VkPipelineViewportStateCreateInfo vp { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+            VkPipelineRasterizationStateCreateInfo rs { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
+            VkPipelineMultisampleStateCreateInfo ms { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+            VkPipelineColorBlendAttachmentState ba { .colorWriteMask = 0xF };
+            VkPipelineColorBlendStateCreateInfo cb { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
+            VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo dyn { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynStates };
+            VkFormat colorFormat = swapchain().getFormat();
+            VkPipelineRenderingCreateInfo rendering { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &colorFormat };
+            VkGraphicsPipelineCreateInfo gp {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
+                .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                .pColorBlendState = &cb, .pDynamicState = &dyn, .layout = m_pipe_layout,
+            };
+            vkCreateGraphicsPipelines(device(), VK_NULL_HANDLE, 1, &gp, nullptr, &m_pipeline);
             m_ready = true;
-
-            printLine("Rendering. ESC quit, F fullscreen.");
+            setTitle(fmt::format("bccompress — {} [{}] {}",
+                m_encoded.report.format_name, m_encoded.report.backend_name, m_title_extra));
+            printLine("Keys: 1=compressed  2=original  3=diff  F=fullscreen  ESC=quit");
         }
 
-        ~WorkbenchWindow()
+        void presentSingle()
         {
-            destroyResources();
+            auto frame = beginDraw();
+            if (!frame || !m_ready)
+                return;
+            VkCommandBuffer cmd = commandBuffer(frame.imageIndex());
+            vkResetCommandBuffer(cmd, 0);
+            VkCommandBufferBeginInfo begin { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            vkBeginCommandBuffer(cmd, &begin);
+            const VkExtent2D extent = swapchainExtent();
+            swapchain().transitionImageToColorAttachment(cmd, frame.imageIndex());
+            VkRenderingAttachmentInfo color {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView = swapchain().getImageView(frame.imageIndex()),
+                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                .clearValue = { .color = {{ 0.05f, 0.05f, 0.08f, 1.0f }} },
+            };
+            VkRenderingInfo ri {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = { .extent = extent },
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = &color,
+            };
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline);
+
+            const float ia = float(m_encoded.width) / float(m_encoded.height);
+            const float wa = float(extent.width) / float(extent.height);
+            float vpW = float(extent.width), vpH = float(extent.height), vpX = 0, vpY = 0;
+            if (wa > ia) { vpW = float(extent.height) * ia; vpX = (float(extent.width) - vpW) * 0.5f; }
+            else if (wa < ia) { vpH = float(extent.width) / ia; vpY = (float(extent.height) - vpH) * 0.5f; }
+            VkViewport viewport { vpX, vpY, vpW, vpH, 0, 1 };
+            VkRect2D scissor { { int32_t(vpX), int32_t(vpY) }, { u32(std::ceil(vpW)), u32(std::ceil(vpH)) } };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipe_layout, 0, 1, &m_desc_set, 0, nullptr);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &m_vbo, &off);
+            vkCmdBindIndexBuffer(cmd, m_ibo, 0, VK_INDEX_TYPE_UINT16);
+            vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+            vkCmdEndRendering(cmd);
+            swapchain().transitionImageToPresent(cmd, frame.imageIndex());
+            vkEndCommandBuffer(cmd);
+            frame.submitAndPresent(graphicsQueue(), cmd);
+        }
+
+        void bindSingleView(int mode)
+        {
+            VkImageView view = m_encoded.view;
+            if (mode == 2 && m_original.view) view = m_original.view;
+            if (mode == 3 && m_diff.view) view = m_diff.view;
+            VkDescriptorImageInfo ii { .sampler = m_sampler, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkWriteDescriptorSet w {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = m_desc_set, .dstBinding = 0, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii,
+            };
+            vkUpdateDescriptorSets(device(), 1, &w, 0, nullptr);
+        }
+
+    public:
+        GridWindow(VulkanContext& context, int w, int h,
+                   std::unique_ptr<Bitmap> source, u32 compression,
+                   std::string titleExtra, bool bench, bool single,
+                   EncodeOptions singleOptions)
+            : VulkanWindow(context, w, h, 0)
+            , m_source(std::move(source))
+            , m_compression(compression)
+            , m_title_extra(std::move(titleExtra))
+            , m_bench(bench)
+            , m_single(single || bench)
+            , m_single_options(singleOptions)
+        {
+        }
+
+        void onDeviceReady() override
+        {
+            m_encoder = new TextureEncoder(physicalDevice(), device(), graphicsQueue(), commandPool());
+
+            if (m_single)
+            {
+                setupSingle();
+                return;
+            }
+
+            encodeGrid();
+            m_ready = true;
+            updateTitle();
+        }
+
+        ~GridWindow()
+        {
+            if (device() != VK_NULL_HANDLE)
+                vkDeviceWaitIdle(device());
+
+            if (m_encoder)
+            {
+                for (auto& slot : m_slots)
+                {
+                    m_encoder->destroy(slot.diff);
+                    m_encoder->destroy(slot.display);
+                }
+                m_encoder->destroy(m_diff);
+                m_encoder->destroy(m_original);
+                m_encoder->destroy(m_encoded);
+                delete m_encoder;
+                m_encoder = nullptr;
+            }
+
+            if (m_pipeline) vkDestroyPipeline(device(), m_pipeline, nullptr);
+            if (m_pipe_layout) vkDestroyPipelineLayout(device(), m_pipe_layout, nullptr);
+            if (m_desc_pool) vkDestroyDescriptorPool(device(), m_desc_pool, nullptr);
+            if (m_set_layout) vkDestroyDescriptorSetLayout(device(), m_set_layout, nullptr);
+            if (m_sampler) vkDestroySampler(device(), m_sampler, nullptr);
+            if (m_vs) vkDestroyShaderModule(device(), m_vs, nullptr);
+            if (m_fs) vkDestroyShaderModule(device(), m_fs, nullptr);
+            if (m_vbo) vkDestroyBuffer(device(), m_vbo, nullptr);
+            if (m_vbo_mem) vkFreeMemory(device(), m_vbo_mem, nullptr);
+            if (m_ibo) vkDestroyBuffer(device(), m_ibo, nullptr);
+            if (m_ibo_mem) vkFreeMemory(device(), m_ibo_mem, nullptr);
+            if (m_ubo) vkDestroyBuffer(device(), m_ubo, nullptr);
+            if (m_ubo_mem) vkFreeMemory(device(), m_ubo_mem, nullptr);
         }
 
         void onFrame(const FrameInfo& info) override
         {
             MANGO_UNREFERENCED(info);
-            auto frame = beginDraw();
-            if (!frame)
+            if (!m_ready)
                 return;
-            const VkExtent2D extent = swapchainExtent();
-            VkCommandBuffer cmd = commandBuffer(frame.imageIndex());
-            recordCommandBuffer(cmd, frame.imageIndex(), extent);
-            frame.submitAndPresent(graphicsQueue(), cmd);
+            if (m_single)
+                presentSingle();
+            else
+                presentGrid();
         }
 
         void onKeyPress(Keycode code, u32 mask) override
         {
             MANGO_UNREFERENCED(mask);
             if (code == KEYCODE_ESC)
+            {
                 requestQuit();
-            else if (code == KEYCODE_F)
+                return;
+            }
+            if (code == KEYCODE_F)
+            {
                 toggleFullscreen();
+                return;
+            }
+
+            if (m_single)
+            {
+                if (code == KEYCODE_1) bindSingleView(1);
+                else if (code == KEYCODE_2) bindSingleView(2);
+                else if (code == KEYCODE_3) bindSingleView(3);
+                return;
+            }
+
+            if (code == KEYCODE_D)
+            {
+                m_show_diff = !m_show_diff;
+                updateTitle();
+                return;
+            }
+            if (code == KEYCODE_0)
+            {
+                m_focus = -1;
+                updateTitle();
+                return;
+            }
+            if (code >= KEYCODE_1 && code <= KEYCODE_9)
+            {
+                const int idx = int(code - KEYCODE_1);
+                if (idx < int(m_slots.size()))
+                {
+                    m_focus = idx;
+                    updateTitle();
+                }
+            }
         }
     };
+
+    const char* GridWindow::g_vs_src = R"(#version 450
+    layout(location = 0) in vec2 inPosition;
+    layout(location = 1) in vec2 inUV;
+    layout(location = 0) out vec2 fragUV;
+    void main() {
+        gl_Position = vec4(inPosition, 0.0, 1.0);
+        fragUV = inUV;
+    }
+)";
+
+    const char* GridWindow::g_fs_src = R"(#version 450
+    layout(location = 0) in vec2 fragUV;
+    layout(location = 0) out vec4 outColor;
+    layout(binding = 0) uniform sampler2D uTexture;
+    layout(binding = 1) uniform ExposureBlock { float exposure; } uExposure;
+    void main() {
+        vec2 uv = vec2(fragUV.x, 1.0 - fragUV.y);
+        vec3 color = texture(uTexture, uv).rgb;
+        float e = uExposure.exposure;
+        if (e > 0.0)
+            color = vec3(1.0) - exp(-color * e);
+        outColor = vec4(color, 1.0);
+    }
+)";
 
     void printCaps(VkPhysicalDevice physical)
     {
@@ -619,10 +956,16 @@ int mangoMain(const CommandLine& commands)
     commands.usage("[options] <image>");
     commands.option("--format", "bc1|bc1a|bc2|bc3|bc4|bc5|bc6h|bc7 (default: bc1)",
         [&](std::string_view value) { args.format = std::string(value); });
-    commands.option("--effort", "encode effort 0..9 (reserved for backends)",
+    commands.option("--backend", "auto|compute|cpu (bench/single only)",
+        [&](std::string_view value) { args.backend = std::string(value); });
+    commands.option("--effort", "encode effort (bench/single; grid uses e0..e3)",
         [&](std::string_view value) { args.effort = int(std::strtol(std::string(value).c_str(), nullptr, 10)); });
-    commands.flag("--list", "list BC format availability (needs a window/device) and exit",
+    commands.flag("--list", "list BC format availability and exit",
         [&]() { args.list = true; });
+    commands.flag("--bench", "encode one variant, print CSV, quit",
+        [&]() { args.bench = true; });
+    commands.flag("--single", "single-tile A/B view instead of comparison grid",
+        [&]() { args.single = true; });
     commands.flag("--validate", "enable Vulkan validation",
         [&]() { args.validate = true; });
     commands.positional([&](std::string_view token) { args.filename = std::string(token); });
@@ -634,8 +977,11 @@ int mangoMain(const CommandLine& commands)
     {
         commands.printHelp();
         printLine("");
-        printLine("Encode RGBA → BC via TextureEncoder (CPU today), upload VkImage, render a quad.");
-        printLine("Example:  bccompress --format bc1 photo.png");
+        printLine("Default: comparison GRID (ORIG + CPU + GPU e0..e3 for bc1).");
+        printLine("Example:  bccompress photo.png");
+        printLine("Bench:    bccompress --bench --backend compute --effort 1 photo.png");
+        printLine("Single:   bccompress --single --backend cpu photo.png");
+        printLine("Grid keys: 0=overview  1-N=focus  D=abs-diff  F=fullscreen  ESC=quit");
         return 1;
     }
 
@@ -686,48 +1032,129 @@ int mangoMain(const CommandLine& commands)
 
         VulkanContext context(instance);
 
-        auto bitmap = std::make_unique<Bitmap>(
-            args.filename, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-        if (!bitmap->image)
+        EncodeOptions options;
+        options.compression = compression;
+        options.effort = args.effort;
+        if (args.backend == "compute")
+            options.backend = EncodeBackend::Compute;
+        else if (args.backend == "cpu")
+            options.backend = EncodeBackend::Cpu;
+        else if (args.backend == "auto")
+            options.backend = EncodeBackend::Auto;
+        else
+        {
+            printLine(Print::Error, "Unknown --backend '{}' (use auto|compute|cpu).", args.backend);
+            return 1;
+        }
+
+        // Native decode first — EXR/UltraHDR land as float; LDR as integer.
+        auto native = std::make_unique<Bitmap>(args.filename);
+        if (!native->image)
         {
             printLine(Print::Error, "Failed to load '{}'.", args.filename);
             return 1;
         }
 
-        EncodeOptions options;
-        options.compression = compression;
-        options.effort = args.effort;
-        options.prefer_compute = true;
+        const Format rgba8(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8);
+        const Format rgba16f(64, Format::FLOAT16, Format::RGBA, 16, 16, 16, 16);
+        const Format rgba32f(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
+        const bool bc6h = (compression == TextureCompression::BC6H_UF16 ||
+                           compression == TextureCompression::BC6H_SF16);
 
         std::unique_ptr<Bitmap> encodeSource;
-        if (compression == TextureCompression::BC6H_UF16 ||
-            compression == TextureCompression::BC6H_SF16)
+        if (bc6h)
         {
-            encodeSource = std::make_unique<Bitmap>(
-                bitmap->width, bitmap->height,
-                Format(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32));
-            encodeSource->blit(0, 0, *bitmap);
+            // Keep FP16/FP32 as-is; promote LDR → FP16; demote FP64 → FP32.
+            if (native->format.type == Format::FLOAT16)
+            {
+                if (native->format == rgba16f)
+                    encodeSource = std::move(native);
+                else
+                {
+                    encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba16f);
+                    encodeSource->blit(0, 0, *native);
+                }
+            }
+            else if (native->format.type == Format::FLOAT32)
+            {
+                if (native->format == rgba32f)
+                    encodeSource = std::move(native);
+                else
+                {
+                    encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba32f);
+                    encodeSource->blit(0, 0, *native);
+                }
+            }
+            else if (native->format.type == Format::FLOAT64)
+            {
+                encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba32f);
+                encodeSource->blit(0, 0, *native);
+            }
+            else
+            {
+                encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba16f);
+                encodeSource->blit(0, 0, *native);
+            }
         }
         else
         {
-            encodeSource = std::move(bitmap);
+            if (native->format == rgba8)
+                encodeSource = std::move(native);
+            else
+            {
+                encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba8);
+                encodeSource->blit(0, 0, *native);
+            }
         }
 
-        auto [ww, wh] = windowSizeForImage(encodeSource->width, encodeSource->height);
+        const char* typeName =
+            encodeSource->format.type == Format::FLOAT16 ? "FP16" :
+            encodeSource->format.type == Format::FLOAT32 ? "FP32" :
+            encodeSource->format.type == Format::FLOAT64 ? "FP64" :
+            encodeSource->format.isFloat() ? "float" : "UNORM";
+        printLine("source:  {}x{}  {}  {}-bit  ({} bytes/px)",
+            encodeSource->width, encodeSource->height, typeName,
+            encodeSource->format.bits, encodeSource->format.bytes());
+
         std::string title = args.filename;
         if (auto slash = title.find_last_of("/\\"); slash != std::string::npos)
             title = title.substr(slash + 1);
 
-        WorkbenchWindow window(context, ww, wh, std::move(encodeSource), options, title);
+        const bool useSingle = args.bench || args.single;
+        int cols = 1, rows = 1;
+        if (!useSingle)
+        {
+            const bool is_bc6h =
+                compression == TextureCompression::BC6H_UF16 ||
+                compression == TextureCompression::BC6H_SF16;
+            const bool is_bc7 = compression == TextureCompression::BC7_UNORM;
+            const bool has_compute =
+                compression == TextureCompression::BC1_UNORM ||
+                compression == TextureCompression::BC1_UNORM_ALPHA ||
+                compression == TextureCompression::BC3_UNORM ||
+                compression == TextureCompression::BC4_UNORM ||
+                compression == TextureCompression::BC5_UNORM ||
+                is_bc6h || is_bc7;
+            // BC6H/BC7: ORIG + GPU e0..e3 (no CPU). Others with compute: ORIG+CPU+e0..e3.
+            const int tiles = (is_bc6h || is_bc7) ? 5 : (has_compute ? 6 : 2);
+            gridDims(tiles, cols, rows);
+        }
+        auto [ww, wh] = useSingle
+            ? std::pair<int,int>{ std::min(encodeSource->width, 1280),
+                                  int(std::lround(1280.0 * encodeSource->height / std::max(encodeSource->width, 1))) }
+            : windowSizeForGrid(encodeSource->width, encodeSource->height, cols, rows);
+
+        GridWindow window(context, ww, wh, std::move(encodeSource), compression,
+                          title, args.bench, args.single, options);
         if (!window.isDeviceReady())
         {
-            printLine(Print::Error, "Vulkan device/swapchain setup failed (check MoltenVK / GPU drivers).");
+            printLine(Print::Error, "Vulkan device/swapchain setup failed.");
             return 1;
         }
 
         EventLoopConfig config;
         config.mode = FrameMode::Continuous;
-        config.trackDisplayRefreshRate = true;
+        config.trackDisplayRefreshRate = !args.bench;
         config.waitForFrame = true;
 
         EventLoop loop;

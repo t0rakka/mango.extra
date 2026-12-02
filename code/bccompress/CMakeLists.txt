@@ -15,8 +15,18 @@ add_executable(bccompress
     src/main.cpp
     src/texture_encoder.hpp
     src/texture_encoder.cpp
+    src/quality.hpp
+    src/quality.cpp
     src/bc1_compute.hpp
     src/bc1_compute.cpp
+    src/bc4_compute.hpp
+    src/bc4_compute.cpp
+    src/bc6h_compute.hpp
+    src/bc6h_compute.cpp
+    src/bc6h_shader.inc
+    src/bc7_compute.hpp
+    src/bc7_compute.cpp
+    src/bc7_shader.inc
 )
 
 target_include_directories(bccompress PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -31,4 +41,4 @@ if (MSVC)
     target_compile_options(bccompress PRIVATE /W4 /Zc:__cplusplus /utf-8)
 endif()
 
-message(STATUS "bccompress: TextureEncoder sandbox (CPU BC now, compute BC1 planned)")
+message(STATUS "bccompress: TextureEncoder sandbox (CPU BC + BC1/3/4/5/6H/7 compute)")
