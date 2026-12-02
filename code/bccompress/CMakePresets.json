@@ -1,0 +1,36 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": { "major": 3, "minor": 19 },
+    "configurePresets": [
+        {
+            "name": "ninja",
+            "description": "Ninja Release (system / local mango)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
+            "name": "local-mango",
+            "description": "Ninja Release against mango build tree (mango_DIR)",
+            "inherits": ["ninja"],
+            "cacheVariables": {
+                "mango_DIR": "${sourceDir}/../../../mango/build"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "ninja",
+            "configurePreset": "ninja",
+            "jobs": 0
+        },
+        {
+            "name": "local-mango",
+            "configurePreset": "local-mango",
+            "jobs": 0
+        }
+    ]
+}
+
