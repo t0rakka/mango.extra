@@ -808,6 +808,12 @@ namespace
         const u32 ntex = u32(block_w * block_h);
         const u32 recWords = 25 + (ntex + 31) / 32 + ntex;
         u32 nslots = kSlotCount[std::clamp(effort, 0, 3)];
+        // TUNE_DUAL_ONLY: e0 keeps the winning dual plane and skips the 1-plane slot.
+        if (effort <= 0)
+        {
+            if (const char* d = std::getenv("ASTC_ARM_DEFINES"); d && std::strstr(d, "TUNE_DUAL_ONLY"))
+                nslots = 1;
+        }
         // TUNE_NODUAL drops the e0 dual slot for speed A/B tests.
         if (effort <= 0)
         {
@@ -919,17 +925,20 @@ namespace
         const u64 t0 = Time::us();
         submitOneTime([&](VkCommandBuffer cmd)
         {
-            vkCmdFillBuffer(cmd, binBuf, 0, VK_WHOLE_SIZE, 0);
-            VkMemoryBarrier fillBarrier {
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            };
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0, 1, &fillBarrier, 0, nullptr, 0, nullptr);
-            // Passes: 0 setup, 1 sweep, 2 rank, 3 scan, 4 scatter, 5 refine, 6 select.
-            // ntop==1 uses TUNE_DIRECT_REFINE (skip 3/4 counting-sort).
+            // ntop==1 uses TUNE_DIRECT_REFINE and never reads the sort bins.
             const bool directRefine = (ntop == 1);
+            if (!directRefine)
+            {
+                vkCmdFillBuffer(cmd, binBuf, 0, VK_WHOLE_SIZE, 0);
+                VkMemoryBarrier fillBarrier {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                };
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 1, &fillBarrier, 0, nullptr, 0, nullptr);
+            }
+            // Passes: 0 setup, 1 sweep, 2 rank, 3 scan, 4 scatter, 5 refine, 6 select.
             for (u32 base = 0; base < totalBlocks; base += chunk)
                 for (int pass = 0; pass < kPassCount; ++pass)
                 {

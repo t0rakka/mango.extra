@@ -1353,7 +1353,6 @@ void load_block(uint bx, uint by)
         uvec3 c = uvec3(clamp(texelFetch(uSrc, pp, 0).rgb, 0.0, 1.0) * 255.0 + 0.5);
         texp[k] = c.r | (c.g << 8) | (c.b << 16);
     }
-
 }
 
 // LDR void-extent / constant-color (coords = all 1s). UNORM16 = byte-replicated 8-bit.
@@ -1496,6 +1495,26 @@ void main()
     int seeds[MAX_PART_CAND];
     int nseeds = find_partition_candidates(KPART[effort], seeds);
 
+#ifdef TUNE_DUAL_ONLY
+    if (effort == 0u)
+    {
+        int bestCh = 0;
+        float bestPerp = 1e30;
+        for (int ch = 0; ch < 3; ++ch)
+        {
+            setup_dual(ch);
+            if (eperp < bestPerp)
+            {
+                bestPerp = eperp;
+                bestCh = ch;
+            }
+        }
+        if (bestCh != 2)
+            setup_dual(bestCh);
+        write_record(0u, li, 0x800u | uint(bestCh));
+        return;
+    }
+#endif
     setup_partitioning(-1);
     write_record(0u, li, 0u);
     for (int k = 0; k < KPART[effort]; ++k)
