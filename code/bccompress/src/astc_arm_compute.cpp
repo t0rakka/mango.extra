@@ -814,8 +814,11 @@ namespace
             if (const char* d = std::getenv("ASTC_ARM_DEFINES"); d && std::strstr(d, "TUNE_NODUAL"))
                 nslots = 1 + 0 + 0;
         }
-        const u32 widthGroups = u32(std::min(block_w, 12) - 1);   // widths 2..min(bw,12)
-        const u32 groups = std::getenv("ASTC_ARM_GROUPS") ? u32(std::atoi(std::getenv("ASTC_ARM_GROUPS"))) : widthGroups;
+        // Widths 2..min(bw,12). One group per width keeps row-decimation shared and
+        // the sweep uniform. ASTC_ARM_GROUPS=1 walks every width in one thread.
+        const u32 widthGroups = u32(std::min(block_w, 12) - 1);
+        const u32 groups = std::getenv("ASTC_ARM_GROUPS")
+            ? u32(std::atoi(std::getenv("ASTC_ARM_GROUPS"))) : widthGroups;
         const u64 recBytes = u64(nslots) * recWords * 4;
         const u64 partialBytes = u64(nslots) * groups * ntop * 8;
         const u64 perBlock = recBytes + partialBytes + ntop * 4 + ntop * 32;

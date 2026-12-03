@@ -1578,22 +1578,33 @@ void main()
 
         uint list = uint(SIZE_INDEX) * 2u + uint(nplanes - 1);
         uint ngrids = tb.grid_count[list];
+        // groups==1: one thread walks every legal grid. Splitting one thread per
+        // grid width re-read the mode list once per width; the block count already
+        // fills the GPU. ASTC_ARM_GROUPS restores the split.
         uint segW = group + 2u;
-        if (segW <= uint(DIM_X))
+        bool allWidths = (u.groups <= 1u);
+        if (allWidths || segW <= uint(DIM_X))
         {
-        bool rowsDone = false;
+        int rowW = -1;
         for (uint gi = 0u; gi < ngrids; ++gi)
         {
             uvec2 gd = tb.grids[list * uint(MAX_GRIDS) + gi];
-            if ((gd.y & 255u) != segW || (gd.y >> 16) > cutoff) continue;
-            setup_grid(int(gd.y & 255u), int((gd.y >> 8) & 255u));
-            if (!rowsDone)
+            uint gw = gd.y & 255u;
+            if (!allWidths && gw != segW) continue;
+            if ((gd.y >> 16) > cutoff) continue;
+            uint gh = (gd.y >> 8) & 255u;
+            if (gw > uint(DIM_X) || gh > uint(DIM_Y)) continue;
+            setup_grid(int(gw), int(gh));
+            if (rowW != int(gw))
             {
                 decimate_rows();
-                rowsDone = true;
+                rowW = int(gw);
             }
             decimate_ls();
             float base = eperp + edecim;
+            // Weight-quant and endpoint errors are >= 0, so a grid whose infill
+            // residual already loses cannot host the winning mode.
+            if (ntop == maxTop && base >= topE[0]) continue;
             uint m0 = gd.x & 0xFFFFu;
             uint m1 = m0 + (gd.x >> 16);
 
@@ -1713,12 +1724,41 @@ void main()
     load_block(bx, by);
     uint kind = cw & 0xFFFu;
     int seed = -1;
+    // Ideal weights and the plane fit were stored in pass 0. Reloading them
+    // skips a second PCA / dual-plane fit (the whole setup pass's job).
+    uint recSlotFound = 0u;
+    for (uint s = 0u; s < u.slots; ++s)
+    {
+        if (recs[rec_index(s, F_KIND, li)] == kind)
+        {
+            recSlotFound = s;
+            break;
+        }
+    }
+    recSlot = recSlotFound;
+    recLi = li;
+    eperp = uintBitsToFloat(recs[rec_index(recSlot, F_EPERP, li)]);
+    for (int k = 0; k < 3; ++k)
+        plw[k] = uintBitsToFloat(recs[rec_index(recSlot, uint(F_PLW + k), li)]);
+    for (int k = 0; k < 2; ++k)
+        pn[k] = uintBitsToFloat(recs[rec_index(recSlot, uint(F_PN + k), li)]);
+    uint shape = recs[rec_index(recSlot, F_SHAPE, li)];
+    pcount = int(shape & 15u);
+    nplanes = int(shape >> 4);
+    for (int k = 0; k < MASK_WORDS; ++k)
+        pmask[k] = recs[rec_index(recSlot, uint(F_MASK + k), li)];
+    for (int t = 0; t < NTEX; ++t)
+    {
+        uint v = recs[rec_index(recSlot, uint(F_WID + t), li)];
+        wid[t] = float(v & 0xFFFFu) * (1.0 / 65535.0);
+        wid[NTEX + t] = float(v >> 16) * (1.0 / 65535.0);
+    }
     if (kind >= 0x800u)
-        setup_dual(int(kind & 3u));
+        ccs = int(kind & 3u);
     else
     {
+        ccs = -1;
         seed = int(kind) - 1;
-        setup_partitioning(seed);
     }
     const int ITERS[4] = int[4](1, 2, 3, 3);
     uvec4 md = tb.modes[mbase + (cw >> 12)];
