@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Regenerates astc_arm_tables.inc from the vendored ARM astc-encoder sources.
+# Regenerates the astc-arm tables embedded in astc_arm_compute.cpp.
 # Usage: python3 gen_astc_arm_tables.py  (run from src/)
 import re
 from pathlib import Path
@@ -93,5 +93,13 @@ out += arr('kColorUquantToScrambled', sum(cs, []))
 out += arr('kIntegerOfTrits', tri)
 out += arr('kIntegerOfQuints', qui)
 out += arr('kModePercentile', percentiles, 'u16')
-Path('astc_arm_tables.inc').write_text(out)
-print('wrote', len(out))
+cpp = Path('astc_arm_compute.cpp')
+text = cpp.read_text()
+begin = '// BEGIN astc-arm-tables\n'
+end = '// END astc-arm-tables\n'
+if begin not in text or end not in text:
+    raise SystemExit('astc_arm_compute.cpp is missing the astc-arm-tables markers')
+pre, rest = text.split(begin, 1)
+_, post = rest.split(end, 1)
+cpp.write_text(pre + begin + out + end + post)
+print('updated', cpp, len(out))

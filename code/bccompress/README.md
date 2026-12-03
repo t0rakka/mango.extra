@@ -44,14 +44,14 @@ cmake --build --preset ninja
 | `src/texture_encoder.*` | Encoder façade + CPU/compute dispatch + display |
 | `src/bc1_compute.*` | BC1 compute pipeline (original GLSL) |
 | `src/bc4_compute.*` | BC3/4/5 compute |
-| `src/bc6h_compute.*` / `bc6h_mode11.glsl` | BC6H UF mode-11 (Narkowicz) |
-| `src/bc7_compute.*` / `bc7_mode6.glsl` | BC7 mode-6 (ArmorPaint/bc7enc) |
-| `src/etc1_compute.*` / `etc1_mode.glsl` | ETC1 I/D baseline |
-| `src/etc2_compute.*` / `etc2_rgb.glsl` | ETC2 RGB I/D/T/H/P |
-| `src/etc2_a1_compute.*` / `etc2_a1.glsl` | ETC2 punch-through A1 |
-| `src/etc2_rgba_compute.*` / `etc2_rgba.glsl` | ETC2 RGBA (EAC α + RGB) |
-| `src/eac_compute.*` / `eac_r11.glsl` | EAC R11 unsigned/signed |
-| `src/eac_rg_compute.*` / `eac_rg11.glsl` | EAC RG11 unsigned/signed |
+| `src/bc6h_compute.*` | BC6H UF mode-11 (Narkowicz); shader embedded |
+| `src/bc7_compute.*` | BC7 mode-6 (ArmorPaint/bc7enc); shader embedded |
+| `src/etc1_compute.*` | ETC1 I/D baseline; shader embedded |
+| `src/etc2_compute.*` | ETC2 RGB I/D/T/H/P; shader embedded |
+| `src/etc2_a1_compute.*` | ETC2 punch-through A1; shader embedded |
+| `src/etc2_rgba_compute.*` | ETC2 RGBA (EAC α + RGB); shader embedded |
+| `src/eac_compute.*` | EAC R11 unsigned/signed; shader embedded |
+| `src/eac_rg_compute.*` | EAC RG11 unsigned/signed; shader embedded |
 | `src/quality.*` | PSNR / MSLE / abs-diff |
 | `info/ROADMAP.md` | Phased R&D plan |
 | `info/LICENSE-BC1.md` | BC1 kernel license notes |
