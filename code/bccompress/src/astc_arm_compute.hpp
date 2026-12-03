@@ -74,6 +74,7 @@ namespace bccompress
             VkShaderModule shader[kPassCount] = {};
             VkPipeline pipeline[kPassCount] = {};
             u32 maxTop = 0;     // MAX_TOP baked into the shaders
+            std::string defineKey; // ASTC_ARM_DEFINES fingerprint
         };
 
         VkPhysicalDevice m_physical = VK_NULL_HANDLE;

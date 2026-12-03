@@ -2,8 +2,10 @@ R"GLSL(
 #version 450
 /*
     ASTC 4x4 LDR RGB compute — niepp2 path.
-    niepp packaging (MIT) + ARM astcenc-style quality techniques:
-    weight-mode search, LS endpoint re-fit, decode SSE, weight realign.
+    niepp packaging (MIT) + dual-plane / LS refine (astcenc-style).
+    Default: classic QUANT_12 floor + dual QUANT_2/3/5 search.
+    Optional: ASTC_NIEPP2_DEFINES=TUNE_FULL_1P for 1-plane mode search;
+              TUNE_NO_DUAL / TUNE_DUAL_GATE=N for ablation.
     See info/LICENSE-ASTC.md.
 */
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -1350,7 +1352,9 @@ uvec4 encode_block(vec4 texels[BLOCK_SIZE])
 			bestQw0[i] = qw[i];
 	}
 
-	// 1-plane: alt seed + LS + realign over weight quants that fit with QUANT_256.
+	// 1-plane LS/realign mode search: optional. Ablation on mango1 showed +0.26 dB
+	// for ~+13 ms vs floor+dual; enable with ASTC_NIEPP2_DEFINES=TUNE_FULL_1P.
+#ifdef TUNE_FULL_1P
 	vec4 ep_alt0, ep_alt1;
 	max_accumulation_pixel_direction(texels, ep_alt0, ep_alt1);
 	const uint WQ_1P[3] = uint[3](QUANT_8, QUANT_10, QUANT_12);
@@ -1390,8 +1394,16 @@ uvec4 encode_block(vec4 texels[BLOCK_SIZE])
 			}
 		}
 	}
+#endif // TUNE_FULL_1P
 
 	// Dual QUANT_256 + QUANT_2/3 (coarse weights, fine endpoints).
+#ifndef TUNE_NO_DUAL
+	bool tryDual = true;
+#ifdef TUNE_DUAL_GATE
+	// Skip dual when 1p SSE is already tight (per-texel mean ~ < gate).
+	tryDual = bestE > float(TUNE_DUAL_GATE);
+#endif
+	if (tryDual)
 	{
 		const uint WQ_DUAL[2] = uint[2](QUANT_2, QUANT_3);
 		for (int ch = 0; ch < 3; ++ch)
@@ -1436,6 +1448,7 @@ uvec4 encode_block(vec4 texels[BLOCK_SIZE])
 	}
 
 	// Dual finer weights: leftover bits select cq (Q5→Q48, Q4→Q160).
+	if (tryDual)
 	{
 		const uint WQ_D[1] = uint[1](QUANT_5);
 		const uint CQ_D[1] = uint[1](QUANT_48);
@@ -1485,6 +1498,7 @@ uvec4 encode_block(vec4 texels[BLOCK_SIZE])
 			}
 		}
 	}
+#endif // TUNE_NO_DUAL
 
 	// 2-partition: QUANT_16+QUANT_8.
 	uvec4 best2p = uvec4(0u);
@@ -1687,4 +1701,5 @@ void main()
     uint blockID = by * u.blocksX + bx;
     blocks[blockID] = encode_block(texels);
 }
+
 )GLSL"

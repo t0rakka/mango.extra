@@ -40,9 +40,11 @@ namespace
     };
 
     // Ranked candidates refined per block, by effort (pass 1 runs one invocation per rank).
-    static const u32 kTopCount[4] = { 3, 4, 6, 10 };
+    // e0: ntop=1 is ~2× faster than 3 at ~−0.1 dB on mango1; raise via ASTC_ARM_NTOP.
+    static const u32 kTopCount[4] = { 1, 4, 6, 10 };
 
     // Candidate slots per block by effort: 1 partition, 2-partition seeds, dual plane.
+    // Slots: 1p + KPART 2p seeds + dual planes. e0 keeps one dual (best channel).
     static const u32 kSlotCount[4] = { 1 + 0 + 1, 1 + 2 + 1, 1 + 4 + 3, 1 + 8 + 3 };
 
     // Sweep assigns one group per grid width (segW = group + 2), covering widths 2..min(bw,12).
@@ -453,9 +455,11 @@ namespace
     bool AstcArmCompute::buildSize(int si, u32 ntop, std::string& error)
     {
         SizePipe& pipe = m_sizes[si];
-        if (pipe.pipeline[0] && pipe.maxTop == ntop)
+        const char* envDefines = std::getenv("ASTC_ARM_DEFINES");
+        const std::string defineKey = envDefines ? envDefines : "";
+        if (pipe.pipeline[0] && pipe.maxTop == ntop && pipe.defineKey == defineKey)
             return true;
-        // Effort / ntop changed: drop the previous specialization for this footprint.
+        // Effort / ntop / defines changed: drop the previous specialization for this footprint.
         if (pipe.pipeline[0])
         {
             for (int p = 0; p < kPassCount; ++p)
@@ -466,13 +470,14 @@ namespace
                 pipe.shader[p] = VK_NULL_HANDLE;
             }
             pipe.maxTop = 0;
+            pipe.defineKey.clear();
         }
 
         std::string defines;
-        if (const char* env = std::getenv("ASTC_ARM_DEFINES"))
+        if (envDefines)
         {
             // "A=1;B" -> "#define A 1\n#define B\n"
-            std::string list = env;
+            std::string list = envDefines;
             size_t start = 0;
             while (start < list.size())
             {
@@ -488,6 +493,10 @@ namespace
         // Keep private top-N arrays tight: register pressure in sweep scales with MAX_TOP.
         if (defines.find("MAX_TOP") == std::string::npos)
             defines += "#define MAX_TOP " + std::to_string(ntop) + "\n";
+        // ntop==1: skip shape counting-sort; refine candidates in buffer order.
+        if (ntop == 1 && defines.find("TUNE_DIRECT_REFINE") == std::string::npos
+            && defines.find("TUNE_SORT_REFINE") == std::string::npos)
+            defines += "#define TUNE_DIRECT_REFINE\n";
 
         Compiler compiler;
         const std::string name = std::to_string(kSizes[si][0]) + "x" + std::to_string(kSizes[si][1]);
@@ -517,6 +526,7 @@ namespace
             }
         }
         pipe.maxTop = ntop;
+        pipe.defineKey = defineKey;
         return true;
     }
 
@@ -797,7 +807,13 @@ namespace
         // Scratch per block: candidate records, sweep partials, ranked candidate words, refined results.
         const u32 ntex = u32(block_w * block_h);
         const u32 recWords = 25 + (ntex + 31) / 32 + ntex;
-        const u32 nslots = kSlotCount[std::clamp(effort, 0, 3)];
+        u32 nslots = kSlotCount[std::clamp(effort, 0, 3)];
+        // TUNE_NODUAL drops the e0 dual slot for speed A/B tests.
+        if (effort <= 0)
+        {
+            if (const char* d = std::getenv("ASTC_ARM_DEFINES"); d && std::strstr(d, "TUNE_NODUAL"))
+                nslots = 1 + 0 + 0;
+        }
         const u32 widthGroups = u32(std::min(block_w, 12) - 1);   // widths 2..min(bw,12)
         const u32 groups = std::getenv("ASTC_ARM_GROUPS") ? u32(std::atoi(std::getenv("ASTC_ARM_GROUPS"))) : widthGroups;
         const u64 recBytes = u64(nslots) * recWords * 4;
@@ -880,10 +896,13 @@ namespace
             static const char* kPassNames[kPassCount] = { "setup", "sweep", "rank", "scan", "scatter", "refine", "select" };
             submitOneTime([&](VkCommandBuffer cmd) { vkCmdFillBuffer(cmd, binBuf, 0, VK_WHOLE_SIZE, 0); });
             double ms[kPassCount] = {};
+            const bool directRefine = (ntop == 1);
             for (int run = 0; run < 2; ++run)       // first run warms up clocks and caches
                 for (u32 base = 0; base < totalBlocks; base += chunk)
                     for (int pass = 0; pass < kPassCount; ++pass)
                     {
+                        if (directRefine && (pass == 3 || pass == 4))
+                            continue;
                         const u64 p0 = Time::us();
                         submitOneTime([&](VkCommandBuffer cmd) { recordPass(cmd, base, pass); });
                         ms[pass] = (run == 0 || base == 0 ? 0.0 : ms[pass]) + double(Time::us() - p0) / 1000.0;
@@ -905,9 +924,14 @@ namespace
             };
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0, 1, &fillBarrier, 0, nullptr, 0, nullptr);
+            // Passes: 0 setup, 1 sweep, 2 rank, 3 scan, 4 scatter, 5 refine, 6 select.
+            // ntop==1 uses TUNE_DIRECT_REFINE (skip 3/4 counting-sort).
+            const bool directRefine = (ntop == 1);
             for (u32 base = 0; base < totalBlocks; base += chunk)
                 for (int pass = 0; pass < kPassCount; ++pass)
                 {
+                    if (directRefine && (pass == 3 || pass == 4))
+                        continue;
                     if (base > 0 || pass > 0)
                         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             0, 1, &passBarrier, 0, nullptr, 0, nullptr);

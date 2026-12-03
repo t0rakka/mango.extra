@@ -129,8 +129,9 @@ namespace bccompress
         EncodedTexture encode(const Surface& source, const EncodeOptions& options);
         void destroy(EncodedTexture& texture);
 
-        // Helper for workbench A/B: upload RGBA8 as a sampleable VkImage.
+        // Helper for workbench A/B: upload RGBA8 or float as a sampleable VkImage.
         bool uploadRgbaSurface(EncodedTexture& out, const Surface& rgba);
+        bool uploadFloatRgba(EncodedTexture& out, const Surface& rgba);
 
     private:
         VkPhysicalDevice m_physical = VK_NULL_HANDLE;
@@ -205,8 +206,6 @@ namespace bccompress
         bool uploadBlocks(EncodedTexture& out, mango::ConstMemory blocks, VkFormat format,
                           u32 width, u32 height);
         bool uploadRgba(EncodedTexture& out, const Surface& rgba);
-        // FLOAT16 → R16G16B16A16_SFLOAT; FLOAT32 (and other float) → R32G32B32A32_SFLOAT.
-        bool uploadFloatRgba(EncodedTexture& out, const Surface& rgba);
     };
 
     const char* backendName(EncodeBackend backend);

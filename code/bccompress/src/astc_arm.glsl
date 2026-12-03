@@ -1095,9 +1095,14 @@ void refine_candidate(uint mode, int seed, uint cq, uint wq, int iters)
         qi[j] = quant_weight(GV(j), wq);
     compute_all_P(wq);
 
-    int passes = 1 + int(min(u.effort & 15u, 3u)) / 2;
+    // e0: skip weight realign (LS + ordered endpoints already carry most quality).
+    uint eff = min(u.effort & 15u, 3u);
+    int passes = (eff == 0u) ? 0 : (1 + int(eff) / 2);
 #ifdef TUNE_NOREALIGN
     passes = 0;
+#endif
+#ifdef TUNE_REALIGN
+    passes = 1 + int(eff) / 2;
 #endif
     for (int it = 0; it < iters; ++it)
     {
@@ -1453,11 +1458,19 @@ void main()
     return;
     uint li = 0u;
 #elif PASS == 5
-    // Refine one ranked candidate exactly, in shape order.
+    // Refine one ranked candidate exactly.
+#ifdef TUNE_DIRECT_REFINE
+    // ntop==1: refine in candidate-buffer order (skip counting-sort).
+    uint item = gl_GlobalInvocationID.x;
+    if (item >= u.ntop * u.blockCount) return;
+    uint li = item % u.blockCount;
+#else
+    // Shape-sorted order for better refine coherence when ntop>1.
     uint pos = gl_GlobalInvocationID.x;
     if (pos >= bins[2u * uint(NKEYS)]) return;
     uint item = order[pos];
     uint li = item % u.blockCount;
+#endif
 #else
     uint li = gl_GlobalInvocationID.x;
     if (li >= u.blockCount) return;
@@ -1474,8 +1487,7 @@ void main()
         if (block_is_constant(solidRgb))
         {
             // Skip partition/dual setup — select pass emits void-extent.
-            uint nslots = uint(1 + KPART[effort] + (effort < 2u ? 1 : 3));
-            for (uint slot = 0u; slot < nslots; ++slot)
+            for (uint slot = 0u; slot < u.slots; ++slot)
                 write_record(slot, li, KIND_NONE);
             return;
         }
@@ -1497,8 +1509,17 @@ void main()
             write_record(slot, li, KIND_NONE);
     }
     uint dslot = uint(1 + KPART[effort]);
-    if (effort < 2u)
+    // Dual plane slots: e0/e1=1 (best channel), e2/e3=all 3.
+    // TUNE_NODUAL drops dual at e0 for speed A/B (large PSNR hit on photos).
+    const int KDUAL[4] = int[4](1, 1, 3, 3);
+#ifdef TUNE_NODUAL
+    int ndual = (effort == 0u) ? 0 : KDUAL[effort];
+#else
+    int ndual = KDUAL[effort];
+#endif
+    if (ndual == 1)
     {
+        // Rank dual channels by setup eperp (plane fit residual); keep best.
         int bestCh = 0;
         float bestPerp = 1e30;
         for (int ch = 0; ch < 3; ++ch)
@@ -1510,10 +1531,12 @@ void main()
                 bestCh = ch;
             }
         }
-        setup_dual(bestCh);
+        // Re-run only if the winner wasn't the last channel (already resident).
+        if (bestCh != 2)
+            setup_dual(bestCh);
         write_record(dslot, li, 0x800u | uint(bestCh));
     }
-    else
+    else if (ndual >= 3)
     {
         for (int ch = 0; ch < 3; ++ch)
         {
@@ -1525,7 +1548,8 @@ void main()
 #elif PASS == 1
     // Sweep: one grid group of one candidate; keep the local top-N estimates.
     // astcenc block mode usage percentile cutoff (x10000), per effort.
-    const uint CUTOFF[4] = uint[4](10000u, 10000u, 10000u, 10000u);
+    // e0: 9000 keeps common modes (~46 of 113) — big sweep win, ~0.1–0.3 dB hit vs 10000.
+    const uint CUTOFF[4] = uint[4](9000u, 10000u, 10000u, 10000u);
     uint cutoff = CUTOFF[effort];
 #ifdef TUNE_CUTOFF
     cutoff = TUNE_CUTOFF;
@@ -1640,7 +1664,7 @@ void main()
 
 #elif PASS == 2
     // Rank: merge the sweep results into the global top-N candidate words.
-    uint nslots = uint(1 + KPART[effort] + (effort < 2u ? 1 : 3));
+    uint nslots = u.slots;
     int maxTop = int(u.ntop);
     float topE[MAX_TOP];
     uint topW[MAX_TOP];
@@ -1672,13 +1696,20 @@ void main()
     {
         uint cw = i < ntop ? topW[i] : 0xFFFFFFFFu;
         cands[uint(i) * u.blockCount + li] = cw;
+#ifndef TUNE_DIRECT_REFINE
         if (i < ntop)
             atomicAdd(bins[cand_key(cw)], 1u);
+#endif
     }
 
 #elif PASS == 5
     uint slot = item;
     uint cw = cands[slot];
+    if (cw == 0xFFFFFFFFu)
+    {
+        results[slot].e = 1e30;
+        return;
+    }
     load_block(bx, by);
     uint kind = cw & 0xFFFu;
     int seed = -1;

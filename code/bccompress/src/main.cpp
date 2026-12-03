@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -80,24 +81,48 @@ namespace
         return { std::max(outW, 320), std::max(outH, 240) };
     }
 
-    void imageBarrier(VkCommandBuffer cmd, VkImage image,
-                      VkImageLayout oldLayout, VkImageLayout newLayout,
-                      VkAccessFlags srcAccess, VkAccessFlags dstAccess,
-                      VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage)
+    // What a shader sample of this format already is.
+    // sRGB formats are decoded by the sampler. Float and HDR blocks are light.
+    // UNORM blocks and 8-bit previews are still sRGB code values.
+    bool sampledValuesAreLinear(VkFormat format)
     {
-        VkImageMemoryBarrier barrier
+        if (isSRGB(format))
+            return true;
+
+        switch (format)
         {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = srcAccess,
-            .dstAccessMask = dstAccess,
-            .oldLayout = oldLayout,
-            .newLayout = newLayout,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-        };
-        vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+            case VK_FORMAT_R16_SFLOAT:
+            case VK_FORMAT_R16G16_SFLOAT:
+            case VK_FORMAT_R16G16B16_SFLOAT:
+            case VK_FORMAT_R16G16B16A16_SFLOAT:
+            case VK_FORMAT_R32_SFLOAT:
+            case VK_FORMAT_R32G32_SFLOAT:
+            case VK_FORMAT_R32G32B32_SFLOAT:
+            case VK_FORMAT_R32G32B32A32_SFLOAT:
+            case VK_FORMAT_BC4_SNORM_BLOCK:
+            case VK_FORMAT_BC5_SNORM_BLOCK:
+            case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+            case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+            case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+            case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+            case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK:
+            case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK:
+                return true;
+            default:
+                return false;
+        }
     }
 
     void aspectFitRect(int cellX0, int cellY0, int cellX1, int cellY1,
@@ -256,8 +281,9 @@ namespace
     {
         std::string label;
         EncodeReport report;
-        EncodedTexture display;     // RGBA for blit (decoded or source)
-        EncodedTexture diff;        // abs-diff x8 vs original
+        EncodedTexture display;     // block VkImage, or RGBA fallback
+        EncodedTexture diff;        // abs-diff, display-referred 8-bit
+        EncodedTexture caption;     // caption strip, display-referred 8-bit
         bool ready = false;
         bool is_original = false;
     };
@@ -313,6 +339,17 @@ namespace
         float m_exposure = 0.0f;
         int m_single_view = 1; // 1=compressed 2=original 3=diff
         bool m_scene_linear = false; // HDR BC6H / ASTC float content
+
+        // Samples a tile into the linear float target. sRGB-decodes only when the
+        // VkImage's sampled values are still nonlinear code values.
+        VkPipeline m_present_pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout m_present_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout m_present_set_layout = VK_NULL_HANDLE;
+        VkDescriptorPool m_present_pool = VK_NULL_HANDLE;
+        VkSampler m_present_sampler = VK_NULL_HANDLE;
+        VkShaderModule m_present_vs = VK_NULL_HANDLE;
+        VkShaderModule m_present_fs = VK_NULL_HANDLE;
+        std::unordered_map<VkImage, VkDescriptorSet> m_view_sets;
         SurfaceFormatIntent m_requested_format = SurfaceFormatIntent::HDR;
 
         std::unique_ptr<Allocator> m_allocator;
@@ -410,13 +447,30 @@ namespace
             return specs;
         }
 
-        bool uploadPreview(VariantSlot& slot, const Surface& rgba, const std::string& caption)
+        bool uploadSourceImage(EncodedTexture& out)
         {
-            Bitmap labeled(rgba.width, rgba.height,
-                Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-            toDisplayRgba8(rgba, labeled);
-            drawLabelStrip(labeled, caption);
-            return m_encoder->uploadRgbaSurface(slot.display, labeled);
+            if (m_source->format.isFloat())
+                return m_encoder->uploadFloatRgba(out, *m_source);
+            return m_encoder->uploadRgbaSurface(out, *m_source);
+        }
+
+        bool uploadLabel(EncodedTexture& out, const std::string& caption)
+        {
+            Bitmap strip(512, 22, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+            drawLabelStrip(strip, caption);
+            return m_encoder->uploadRgbaSurface(out, strip);
+        }
+
+        void adoptImage(EncodedTexture& dst, EncodedTexture& src)
+        {
+            dst = src;
+            dst.decoded_rgba.clear();
+            dst.decoded_diff_rgba.clear();
+            src.image = VK_NULL_HANDLE;
+            src.view = VK_NULL_HANDLE;
+            src.memory = VK_NULL_HANDLE;
+            src.decoded_rgba.clear();
+            src.decoded_diff_rgba.clear();
         }
 
         void encodeGrid()
@@ -439,7 +493,8 @@ namespace
 
                 if (specs[i].is_original)
                 {
-                    slot.ready = uploadPreview(slot, *m_source, "ORIG  source");
+                    slot.ready = uploadSourceImage(slot.display);
+                    uploadLabel(slot.caption, "ORIG  source");
                     printLine("{:<8} {:<8} {:>8} {:>10} {:>10} {:>10}",
                         slot.label, "-", "-", "-", "ref", "-");
                     continue;
@@ -483,7 +538,12 @@ namespace
                     makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
 
                 const std::string cap = slotCaption(slot);
-                slot.ready = uploadPreview(slot, decoded, cap);
+                if (encoded.image)
+                {
+                    adoptImage(slot.display, encoded);
+                    slot.ready = true;
+                }
+                uploadLabel(slot.caption, cap);
 
                 EncodedTexture diffTex;
                 Bitmap diffLabeled(diffBmp.width, diffBmp.height,
@@ -528,11 +588,12 @@ namespace
         OutputTransformOptions currentOutputOptions() const
         {
             const VkSurfaceFormatKHR sf = swapchain().getSurfaceFormat();
-            // Scene-linear HDR sample (single view of BC6H / ASTC float). Grid tiles and
-            // LDR / preview RGBA are display-referred after toDisplayRgba8.
-            if (m_single && m_scene_linear && m_single_view == 1)
-                return defaultOutputOptions(sf);
-            return defaultDisplayOutputOptions(sf);
+            // The float target is linear light. iFap's resolve encodes that:
+            // PQ/HLG on HDR, sRGB on SDR. Reinhard only for real scene values on SDR.
+            OutputTransformOptions opt = defaultOutputOptions(sf);
+            if (!isHDR(sf))
+                opt.tonemap = m_scene_linear ? TonemapMode::Reinhard : TonemapMode::None;
+            return opt;
         }
 
         void recreateRenderTarget(VkExtent2D extent)
@@ -549,37 +610,210 @@ namespace
             });
         }
 
-        // Blit a display tile into the Float16 working buffer (GENERAL after clear).
-        void blitTile(VkCommandBuffer cmd, EncodedTexture& tex, VkImage dst,
-                      int x0, int y0, int x1, int y1)
+        bool setupPresent()
         {
-            if (!tex.image)
+            const char* vsSrc = R"(#version 450
+layout(location = 0) out vec2 vUV;
+void main()
+{
+    // Viewport height is positive, so NDC y=-1 is the top. Image row 0 is uv.y=0.
+    vec2 pos[6] = vec2[](
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0),
+        vec2(-1.0, -1.0), vec2( 1.0,  1.0), vec2(-1.0,  1.0));
+    vec2 uv[6] = vec2[](
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
+        vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+    gl_Position = vec4(pos[gl_VertexIndex], 0.0, 1.0);
+    vUV = uv[gl_VertexIndex];
+}
+)";
+            const char* fsSrc = R"(#version 450
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outColor;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(push_constant) uniform Push { uint nonlinear; } pc;
+
+vec3 srgbToLinear(vec3 encoded)
+{
+    vec3 lo = encoded / 12.92;
+    vec3 hi = pow(max((encoded + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), encoded));
+}
+
+void main()
+{
+    vec3 color = texture(uTex, vUV).rgb;
+    if (pc.nonlinear != 0u)
+        color = srgbToLinear(color);
+    outColor = vec4(max(color, vec3(0.0)), 1.0);
+}
+)";
+            Compiler compiler;
+            Shader vs = compiler.compile(vsSrc, ShaderStage::Vertex);
+            Shader fs = compiler.compile(fsSrc, ShaderStage::Fragment);
+            if (!vs || !fs)
+            {
+                printLine(Print::Error, "Present shader compile failed");
+                return false;
+            }
+            m_present_vs = Compiler::createShaderModule(device(), vs);
+            m_present_fs = Compiler::createShaderModule(device(), fs);
+
+            VkDescriptorSetLayoutBinding binding
+            {
+                .binding = 0,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            };
+            VkDescriptorSetLayoutCreateInfo lay
+            {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = 1,
+                .pBindings = &binding,
+            };
+            vkCreateDescriptorSetLayout(device(), &lay, nullptr, &m_present_set_layout);
+
+            VkPushConstantRange pushRange
+            {
+                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+                .offset = 0,
+                .size = sizeof(u32),
+            };
+            VkPipelineLayoutCreateInfo pl
+            {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &m_present_set_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &pushRange,
+            };
+            vkCreatePipelineLayout(device(), &pl, nullptr, &m_present_layout);
+
+            VkDescriptorPoolSize poolSize { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 };
+            VkDescriptorPoolCreateInfo pool
+            {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 64,
+                .poolSizeCount = 1,
+                .pPoolSizes = &poolSize,
+            };
+            vkCreateDescriptorPool(device(), &pool, nullptr, &m_present_pool);
+
+            VkSamplerCreateInfo samp
+            {
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                .magFilter = VK_FILTER_LINEAR,
+                .minFilter = VK_FILTER_LINEAR,
+                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            };
+            vkCreateSampler(device(), &samp, nullptr, &m_present_sampler);
+
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m_present_vs, .pName = "main" },
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m_present_fs, .pName = "main" },
+            };
+            VkPipelineVertexInputStateCreateInfo vi { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+            VkPipelineViewportStateCreateInfo vp { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+            VkPipelineRasterizationStateCreateInfo rs { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.0f };
+            VkPipelineMultisampleStateCreateInfo ms { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+            VkPipelineColorBlendAttachmentState ba { .colorWriteMask = 0xF };
+            VkPipelineColorBlendStateCreateInfo cb { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
+            VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo dyn { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynStates };
+            VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkPipelineRenderingCreateInfo rendering { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &colorFormat };
+            VkGraphicsPipelineCreateInfo gp
+            {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                .pNext = &rendering,
+                .stageCount = 2,
+                .pStages = stages,
+                .pVertexInputState = &vi,
+                .pInputAssemblyState = &ia,
+                .pViewportState = &vp,
+                .pRasterizationState = &rs,
+                .pMultisampleState = &ms,
+                .pColorBlendState = &cb,
+                .pDynamicState = &dyn,
+                .layout = m_present_layout,
+            };
+            if (vkCreateGraphicsPipelines(device(), VK_NULL_HANDLE, 1, &gp, nullptr, &m_present_pipeline) != VK_SUCCESS)
+            {
+                printLine(Print::Error, "Present pipeline creation failed");
+                return false;
+            }
+            return true;
+        }
+
+        VkDescriptorSet viewSet(const EncodedTexture& tex)
+        {
+            if (!tex.view || !m_present_pool)
+                return VK_NULL_HANDLE;
+            auto it = m_view_sets.find(tex.image);
+            if (it != m_view_sets.end())
+                return it->second;
+
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            VkDescriptorSetAllocateInfo alloc
+            {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = m_present_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &m_present_set_layout,
+            };
+            if (vkAllocateDescriptorSets(device(), &alloc, &set) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+
+            VkDescriptorImageInfo image
+            {
+                .sampler = m_present_sampler,
+                .imageView = tex.view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            VkWriteDescriptorSet write
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image,
+            };
+            vkUpdateDescriptorSets(device(), 1, &write, 0, nullptr);
+            m_view_sets.emplace(tex.image, set);
+            return set;
+        }
+
+        void drawSampled(VkCommandBuffer cmd, const EncodedTexture& tex,
+                         int x0, int y0, int x1, int y1)
+        {
+            VkDescriptorSet set = viewSet(tex);
+            if (!set || x1 <= x0 || y1 <= y0)
                 return;
 
-            imageBarrier(cmd, tex.image,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-            VkOffset3D dstOff {};
-            VkExtent3D dstExt {};
-            aspectFitRect(x0, y0, x1, y1, int(tex.width), int(tex.height), dstOff, dstExt);
-
-            VkImageBlit region
+            VkViewport viewport
             {
-                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .srcOffsets = { { 0, 0, 0 }, { int32_t(tex.width), int32_t(tex.height), 1 } },
-                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .dstOffsets = { dstOff, { dstOff.x + int32_t(dstExt.width), dstOff.y + int32_t(dstExt.height), 1 } },
+                .x = float(x0),
+                .y = float(y0),
+                .width = float(x1 - x0),
+                .height = float(y1 - y0),
+                .minDepth = 0.0f,
+                .maxDepth = 1.0f,
             };
-            vkCmdBlitImage(cmd, tex.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
-
-            imageBarrier(cmd, tex.image,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkRect2D scissor { { x0, y0 }, { u32(x1 - x0), u32(y1 - y0) } };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_present_layout,
+                0, 1, &set, 0, nullptr);
+            const u32 nonlinear = sampledValuesAreLinear(tex.format) ? 0u : 1u;
+            vkCmdPushConstants(cmd, m_present_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                0, sizeof(nonlinear), &nonlinear);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
         }
 
         bool presentGrid()
@@ -598,21 +832,44 @@ namespace
             vkBeginCommandBuffer(cmd, &begin);
 
             const VkExtent2D extent = m_render_target->extent();
-            m_render_target->clear(cmd, float32x4(0.05f, 0.05f, 0.07f, 1.0f));
+            {
+            auto colorScope = m_render_target->beginColorAttachmentScope(cmd);
+            VkRenderingAttachmentInfo color
+            {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView = m_render_target->view(),
+                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                .clearValue = { .color = {{ 0.05f, 0.05f, 0.07f, 1.0f }} },
+            };
+            VkRenderingInfo rendering
+            {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = { .extent = extent },
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = &color,
+            };
+            vkCmdBeginRendering(cmd, &rendering);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_present_pipeline);
 
-            // clear() ends ready for compute; sync for transfer blits into GENERAL.
-            imageBarrier(cmd, m_render_target->image(),
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT);
+            auto paint = [&](VariantSlot& slot, int x0, int y0, int x1, int y1)
+            {
+                EncodedTexture& tex = (m_show_diff && slot.diff.image) ? slot.diff : slot.display;
+                if (!tex.image || tex.width <= 0 || tex.height <= 0)
+                    return;
+                VkOffset3D off {};
+                VkExtent3D ext {};
+                aspectFitRect(x0, y0, x1, y1, int(tex.width), int(tex.height), off, ext);
+                drawSampled(cmd, tex, off.x, off.y, off.x + int(ext.width), off.y + int(ext.height));
+                if (!m_show_diff && slot.caption.image && (y1 - y0) > 36)
+                    drawSampled(cmd, slot.caption, x0, y0, x1, y0 + 22);
+            };
 
             if (m_focus >= 0 && m_focus < int(m_slots.size()) && m_slots[size_t(m_focus)].ready)
             {
-                auto& slot = m_slots[size_t(m_focus)];
-                EncodedTexture& tex = (m_show_diff && slot.diff.image) ? slot.diff : slot.display;
-                blitTile(cmd, tex, m_render_target->image(), 0, 0, int(extent.width), int(extent.height));
+                paint(m_slots[size_t(m_focus)], 0, 0, int(extent.width), int(extent.height));
             }
             else
             {
@@ -628,17 +885,12 @@ namespace
                     const int y0 = row * cell_h;
                     const int x1 = (col + 1 == m_grid_cols) ? int(extent.width) : x0 + cell_w;
                     const int y1 = (row + 1 == m_grid_rows) ? int(extent.height) : y0 + cell_h;
-                    EncodedTexture& tex = (m_show_diff && m_slots[i].diff.image)
-                        ? m_slots[i].diff : m_slots[i].display;
-                    blitTile(cmd, tex, m_render_target->image(), x0, y0, x1, y1);
+                    paint(m_slots[i], x0, y0, x1, y1);
                 }
             }
 
-            // Hand off transfer writes to resolve()'s GENERAL→SHADER_READ barrier.
-            imageBarrier(cmd, m_render_target->image(),
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdEndRendering(cmd);
+            }
 
             const OutputTransformOptions out = currentOutputOptions();
             m_render_target->resolve(cmd, swapchain(), frame.imageIndex(), &out);
@@ -648,9 +900,6 @@ namespace
         }
 
         // -------- --single (legacy A/B) --------
-        static const char* g_vs_src;
-        static const char* g_fs_src;
-
         void setupSingle()
         {
             m_encoded = m_encoder->encode(*m_source, m_single_options);
@@ -667,12 +916,7 @@ namespace
                 return;
             }
 
-            {
-                Bitmap origPreview(m_source->width, m_source->height,
-                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-                toDisplayRgba8(*m_source, origPreview);
-                m_encoder->uploadRgbaSurface(m_original, origPreview);
-            }
+            uploadSourceImage(m_original);
             if (!m_encoded.decoded_rgba.empty())
             {
                 Bitmap decoded(m_source->width, m_source->height,
@@ -696,104 +940,13 @@ namespace
                 m_encoder->uploadRgbaSurface(m_diff, diffBmp);
             }
 
-            Compiler compiler;
-            Shader vs = compiler.compile(g_vs_src, ShaderStage::Vertex);
-            Shader fs = compiler.compile(g_fs_src, ShaderStage::Fragment);
-            if (!vs || !fs)
-            {
-                printLine(Print::Error, "Shader compile failed");
-                requestQuit();
-                return;
-            }
-            m_vs = Compiler::createShaderModule(device(), vs);
-            m_fs = Compiler::createShaderModule(device(), fs);
-
-            struct Vertex { float p[2]; float uv[2]; };
-            const Vertex verts[] = {
-                {{-1,-1},{0,1}}, {{1,-1},{1,1}}, {{1,1},{1,0}}, {{-1,1},{0,0}},
-            };
-            const u16 idx[] = { 0,1,2, 2,3,0 };
-            createBuffer(sizeof(verts), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_vbo, m_vbo_mem);
-            createBuffer(sizeof(idx), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ibo, m_ibo_mem);
-            createBuffer(sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ubo, m_ubo_mem);
-            void* mapped = nullptr;
-            vkMapMemory(device(), m_vbo_mem, 0, sizeof(verts), 0, &mapped); std::memcpy(mapped, verts, sizeof(verts)); vkUnmapMemory(device(), m_vbo_mem);
-            vkMapMemory(device(), m_ibo_mem, 0, sizeof(idx), 0, &mapped); std::memcpy(mapped, idx, sizeof(idx)); vkUnmapMemory(device(), m_ibo_mem);
-            vkMapMemory(device(), m_ubo_mem, 0, sizeof(float), 0, &mapped); std::memcpy(mapped, &m_exposure, sizeof(float)); vkUnmapMemory(device(), m_ubo_mem);
-
-            VkDescriptorSetLayoutBinding bindings[2] = {
-                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            };
-            VkDescriptorSetLayoutCreateInfo lay { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings };
-            vkCreateDescriptorSetLayout(device(), &lay, nullptr, &m_set_layout);
-            VkDescriptorPoolSize sizes[2] = {
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-            };
-            VkDescriptorPoolCreateInfo pool { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes };
-            vkCreateDescriptorPool(device(), &pool, nullptr, &m_desc_pool);
-            VkDescriptorSetAllocateInfo ds { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = m_desc_pool, .descriptorSetCount = 1, .pSetLayouts = &m_set_layout };
-            vkAllocateDescriptorSets(device(), &ds, &m_desc_set);
-
-            VkSamplerCreateInfo samp {
-                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                .maxLod = 1.0f,
-            };
-            vkCreateSampler(device(), &samp, nullptr, &m_sampler);
-
-            VkDescriptorImageInfo ii { .sampler = m_sampler, .imageView = m_encoded.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            VkDescriptorBufferInfo bi { .buffer = m_ubo, .range = sizeof(float) };
-            VkWriteDescriptorSet writes[2] = {
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = m_desc_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = m_desc_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi},
-            };
-            vkUpdateDescriptorSets(device(), 2, writes, 0, nullptr);
-
-            VkPipelineLayoutCreateInfo pl { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &m_set_layout };
-            vkCreatePipelineLayout(device(), &pl, nullptr, &m_pipe_layout);
-
-            VkPipelineShaderStageCreateInfo stages[2] = {
-                {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m_vs, .pName = "main"},
-                {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m_fs, .pName = "main"},
-            };
-            VkVertexInputBindingDescription vb { 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
-            VkVertexInputAttributeDescription va[2] = {
-                {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
-                {1, 0, VK_FORMAT_R32G32_SFLOAT, 8},
-            };
-            VkPipelineVertexInputStateCreateInfo vi { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vb, .vertexAttributeDescriptionCount = 2, .pVertexAttributeDescriptions = va };
-            VkPipelineInputAssemblyStateCreateInfo ia { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
-            VkPipelineViewportStateCreateInfo vp { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
-            VkPipelineRasterizationStateCreateInfo rs { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
-            VkPipelineMultisampleStateCreateInfo ms { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-            VkPipelineColorBlendAttachmentState ba { .colorWriteMask = 0xF };
-            VkPipelineColorBlendStateCreateInfo cb { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
-            VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-            VkPipelineDynamicStateCreateInfo dyn { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynStates };
-            // Draw into Float16 working buffer; resolve encodes to swapchain (HDR/SDR).
-            VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-            VkPipelineRenderingCreateInfo rendering { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &colorFormat };
-            VkGraphicsPipelineCreateInfo gp {
-                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
-                .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-                .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
-                .pColorBlendState = &cb, .pDynamicState = &dyn, .layout = m_pipe_layout,
-            };
-            vkCreateGraphicsPipelines(device(), VK_NULL_HANDLE, 1, &gp, nullptr, &m_pipeline);
             m_ready = true;
             setTitle(fmt::format("bccompress — {} [{}] {}",
                 m_encoded.report.format_name, m_encoded.report.backend_name, m_title_extra));
             printLine("Keys: 1=compressed  2=original  3=diff  F=fullscreen  ESC=quit");
         }
+
+
 
         void presentSingle()
         {
@@ -824,22 +977,14 @@ namespace
                     .pColorAttachments = &color,
                 };
                 vkCmdBeginRendering(cmd, &ri);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline);
-
-                const float ia = float(m_encoded.width) / float(m_encoded.height);
-                const float wa = float(extent.width) / float(extent.height);
-                float vpW = float(extent.width), vpH = float(extent.height), vpX = 0, vpY = 0;
-                if (wa > ia) { vpW = float(extent.height) * ia; vpX = (float(extent.width) - vpW) * 0.5f; }
-                else if (wa < ia) { vpH = float(extent.width) / ia; vpY = (float(extent.height) - vpH) * 0.5f; }
-                VkViewport viewport { vpX, vpY, vpW, vpH, 0, 1 };
-                VkRect2D scissor { { int32_t(vpX), int32_t(vpY) }, { u32(std::ceil(vpW)), u32(std::ceil(vpH)) } };
-                vkCmdSetViewport(cmd, 0, 1, &viewport);
-                vkCmdSetScissor(cmd, 0, 1, &scissor);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipe_layout, 0, 1, &m_desc_set, 0, nullptr);
-                VkDeviceSize off = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &m_vbo, &off);
-                vkCmdBindIndexBuffer(cmd, m_ibo, 0, VK_INDEX_TYPE_UINT16);
-                vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_present_pipeline);
+                const EncodedTexture& tex = m_single_view == 2 ? m_original
+                    : m_single_view == 3 ? m_diff : m_encoded;
+                VkOffset3D off {};
+                VkExtent3D ext {};
+                aspectFitRect(0, 0, int(extent.width), int(extent.height),
+                    int(tex.width), int(tex.height), off, ext);
+                drawSampled(cmd, tex, off.x, off.y, off.x + int(ext.width), off.y + int(ext.height));
                 vkCmdEndRendering(cmd);
             }
 
@@ -852,16 +997,6 @@ namespace
         void bindSingleView(int mode)
         {
             m_single_view = mode;
-            VkImageView view = m_encoded.view;
-            if (mode == 2 && m_original.view) view = m_original.view;
-            if (mode == 3 && m_diff.view) view = m_diff.view;
-            VkDescriptorImageInfo ii { .sampler = m_sampler, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            VkWriteDescriptorSet w {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = m_desc_set, .dstBinding = 0, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii,
-            };
-            vkUpdateDescriptorSets(device(), 1, &w, 0, nullptr);
         }
 
     public:
@@ -893,6 +1028,11 @@ namespace
             m_allocator = std::make_unique<Allocator>(
                 instance(), physicalDevice(), device(), VK_API_VERSION_1_3);
             recreateRenderTarget(swapchainExtent());
+            if (!setupPresent())
+            {
+                requestQuit();
+                return;
+            }
 
             m_encoder = new TextureEncoder(physicalDevice(), device(), graphicsQueue(), commandPool());
 
@@ -924,6 +1064,7 @@ namespace
             {
                 for (auto& slot : m_slots)
                 {
+                    m_encoder->destroy(slot.caption);
                     m_encoder->destroy(slot.diff);
                     m_encoder->destroy(slot.display);
                 }
@@ -934,6 +1075,13 @@ namespace
                 m_encoder = nullptr;
             }
 
+            if (m_present_pipeline) vkDestroyPipeline(device(), m_present_pipeline, nullptr);
+            if (m_present_layout) vkDestroyPipelineLayout(device(), m_present_layout, nullptr);
+            if (m_present_pool) vkDestroyDescriptorPool(device(), m_present_pool, nullptr);
+            if (m_present_set_layout) vkDestroyDescriptorSetLayout(device(), m_present_set_layout, nullptr);
+            if (m_present_sampler) vkDestroySampler(device(), m_present_sampler, nullptr);
+            if (m_present_vs) vkDestroyShaderModule(device(), m_present_vs, nullptr);
+            if (m_present_fs) vkDestroyShaderModule(device(), m_present_fs, nullptr);
             if (m_pipeline) vkDestroyPipeline(device(), m_pipeline, nullptr);
             if (m_pipe_layout) vkDestroyPipelineLayout(device(), m_pipe_layout, nullptr);
             if (m_desc_pool) vkDestroyDescriptorPool(device(), m_desc_pool, nullptr);
@@ -1005,31 +1153,6 @@ namespace
             }
         }
     };
-
-    const char* GridWindow::g_vs_src = R"(#version 450
-    layout(location = 0) in vec2 inPosition;
-    layout(location = 1) in vec2 inUV;
-    layout(location = 0) out vec2 fragUV;
-    void main() {
-        gl_Position = vec4(inPosition, 0.0, 1.0);
-        fragUV = inUV;
-    }
-)";
-
-    const char* GridWindow::g_fs_src = R"(#version 450
-    layout(location = 0) in vec2 fragUV;
-    layout(location = 0) out vec4 outColor;
-    layout(binding = 0) uniform sampler2D uTexture;
-    layout(binding = 1) uniform ExposureBlock { float exposure; } uExposure;
-    void main() {
-        vec2 uv = vec2(fragUV.x, 1.0 - fragUV.y);
-        vec3 color = texture(uTexture, uv).rgb;
-        float e = uExposure.exposure;
-        if (e > 0.0)
-            color = vec3(1.0) - exp(-color * e);
-        outColor = vec4(color, 1.0);
-    }
-)";
 
     void printCaps(VkPhysicalDevice physical)
     {
@@ -1183,13 +1306,18 @@ int mangoMain(const CommandLine& commands)
         const bool bc6h = (compression == TextureCompression::BC6H_UF16 ||
                            compression == TextureCompression::BC6H_SF16);
         const bool astc_hdr = (compression == TextureCompression::ASTC_FLOAT_4x4);
-        const bool hdr_source = bc6h || astc_hdr;
+        const bool codec_is_hdr = bc6h || astc_hdr;
+        // Open-range scene light only when both the file and the codec are HDR.
+        // An SDR photo in an HDR codec is display linear in 0..1 after sRGB decode.
+        const bool image_is_scene = native->format.isFloat();
+        const bool show_scene_linear = image_is_scene && codec_is_hdr;
 
         std::unique_ptr<Bitmap> encodeSource;
-        if (hdr_source)
+        if (codec_is_hdr)
         {
-            // Keep FP16/FP32 as-is; promote LDR → FP16; demote FP64 → FP32.
-            if (native->format.type == Format::FLOAT16)
+            // HDR blocks store linear light. Keep a float file. An SDR file's
+            // bytes are sRGB codes — decode them, or the block displays too bright.
+            if (image_is_scene && native->format.type == Format::FLOAT16)
             {
                 if (native->format == rgba16f)
                     encodeSource = std::move(native);
@@ -1199,7 +1327,7 @@ int mangoMain(const CommandLine& commands)
                     encodeSource->blit(0, 0, *native);
                 }
             }
-            else if (native->format.type == Format::FLOAT32)
+            else if (image_is_scene && native->format.type == Format::FLOAT32)
             {
                 if (native->format == rgba32f)
                     encodeSource = std::move(native);
@@ -1209,7 +1337,7 @@ int mangoMain(const CommandLine& commands)
                     encodeSource->blit(0, 0, *native);
                 }
             }
-            else if (native->format.type == Format::FLOAT64)
+            else if (image_is_scene && native->format.type == Format::FLOAT64)
             {
                 encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba32f);
                 encodeSource->blit(0, 0, *native);
@@ -1217,17 +1345,24 @@ int mangoMain(const CommandLine& commands)
             else
             {
                 encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba16f);
-                encodeSource->blit(0, 0, *native);
+                decodeSrgbToLinearFp16(*native, *encodeSource);
             }
         }
         else
         {
-            if (native->format == rgba8)
+            // SDR blocks store sRGB codes. Keep an 8-bit file. A float file is
+            // linear light — encode it, or the block displays too dark.
+            if (!image_is_scene && native->format == rgba8)
                 encodeSource = std::move(native);
-            else
+            else if (!image_is_scene)
             {
                 encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba8);
                 encodeSource->blit(0, 0, *native);
+            }
+            else
+            {
+                encodeSource = std::make_unique<Bitmap>(native->width, native->height, rgba8);
+                encodeLinearToSrgbUnorm(*native, *encodeSource);
             }
         }
 
@@ -1289,7 +1424,7 @@ int mangoMain(const CommandLine& commands)
             : windowSizeForGrid(encodeSource->width, encodeSource->height, cols, rows);
 
         GridWindow window(context, ww, wh, std::move(encodeSource), options.compression,
-                          title, args.bench, args.single, options, deviceConfig, hdr_source);
+                          title, args.bench, args.single, options, deviceConfig, show_scene_linear);
         if (!window.isDeviceReady())
         {
             printLine(Print::Error, "Vulkan device/swapchain setup failed.");

@@ -168,6 +168,66 @@ namespace bccompress
             outRgba8.blit(0, 0, src);
     }
 
+    static float srgbChannelToLinear(float encoded)
+    {
+        return encoded <= 0.04045f
+            ? encoded / 12.92f
+            : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+    }
+
+    static float linearChannelToSrgb(float linear)
+    {
+        const float v = std::clamp(linear, 0.0f, 1.0f);
+        return v <= 0.0031308f
+            ? v * 12.92f
+            : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+    }
+
+    void decodeSrgbToLinearFp16(const Surface& srgb, Surface& outFp16)
+    {
+        const Format f32(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
+        Bitmap linear(srgb.width, srgb.height, f32);
+        TemporaryBitmap src8(srgb, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+        const int w = std::min(src8.width, linear.width);
+        const int h = std::min(src8.height, linear.height);
+        for (int y = 0; y < h; ++y)
+        {
+            const u8* s = src8.address(0, y);
+            float* d = reinterpret_cast<float*>(linear.address(0, y));
+            for (int x = 0; x < w; ++x)
+            {
+                d[x * 4 + 0] = srgbChannelToLinear(s[x * 4 + 0] / 255.0f);
+                d[x * 4 + 1] = srgbChannelToLinear(s[x * 4 + 1] / 255.0f);
+                d[x * 4 + 2] = srgbChannelToLinear(s[x * 4 + 2] / 255.0f);
+                d[x * 4 + 3] = s[x * 4 + 3] / 255.0f;
+            }
+        }
+        outFp16.blit(0, 0, linear);
+    }
+
+    void encodeLinearToSrgbUnorm(const Surface& linear, Surface& outUnorm)
+    {
+        const Format f32(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
+        TemporaryBitmap src(linear, f32);
+        const int w = std::min(src.width, outUnorm.width);
+        const int h = std::min(src.height, outUnorm.height);
+        for (int y = 0; y < h; ++y)
+        {
+            const float* s = reinterpret_cast<const float*>(src.address(0, y));
+            u8* d = outUnorm.address(0, y);
+            for (int x = 0; x < w; ++x)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    const float code = linearChannelToSrgb(s[x * 4 + c]);
+                    d[x * 4 + c] = u8(std::min(255.0f, code * 255.0f + 0.5f));
+                }
+                const float a = std::clamp(s[x * 4 + 3], 0.0f, 1.0f);
+                d[x * 4 + 3] = u8(std::min(255.0f, a * 255.0f + 0.5f));
+            }
+        }
+    }
+
     void markNoHwSampleBadge(Surface& rgba8)
     {
         if (rgba8.width <= 0 || rgba8.height <= 0 || rgba8.format.bytes() < 4)

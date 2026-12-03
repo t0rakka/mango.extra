@@ -1,8 +1,10 @@
 #include "astc_niepp2_compute.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <string>
 
 #include <mango/core/core.hpp>
 #include <mango/image/compression.hpp>
@@ -110,8 +112,26 @@ namespace
         m_queue = queue;
         m_pool = pool;
 
+        std::string defines;
+        if (const char* env = std::getenv("ASTC_NIEPP2_DEFINES"))
+        {
+            // "A=1;B" -> "#define A 1\n#define B\n"
+            std::string list = env;
+            size_t start = 0;
+            while (start < list.size())
+            {
+                size_t end = list.find(';', start);
+                std::string item = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
+                size_t eq = item.find('=');
+                if (!item.empty())
+                    defines += "#define " + (eq == std::string::npos ? item : item.substr(0, eq) + " " + item.substr(eq + 1)) + "\n";
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+        }
+
         Compiler compiler;
-        Shader shader = compiler.compile(kAstcSource, ShaderStage::Compute);
+        Shader shader = compiler.compile(kAstcSource, ShaderStage::Compute, defines);
         if (!shader)
         {
             error = "ASTC niepp2 shader compile failed:\n" + shader.log;

@@ -864,42 +864,29 @@ uvec4 encode_block(vec4 texels[BLOCK_SIZE])
 
 	vec4 ep0, ep1;
 	principal_component_analysis(texels, ep0, ep1);
-	//max_accumulation_pixel_direction(texels, ep0, ep1);
 
-	// endpoints_quant是根据整个128bits减去weights的编码占用和其他配置占用后剩余的bits位数来确定的。
-	// for fast compression!
+	// Fast single-mode: QUANT_12 weights + QUANT_256 endpoints.
 #if HAS_ALPHA
 	uvec4 best_blockmode = uvec4(QUANT_6, QUANT_256, 6, 7);
 #else
 	uvec4 best_blockmode = uvec4(QUANT_12, QUANT_256, 12, 7);
 #endif
 
-//#if !FAST
-//	choose_best_quantmethod(texels, ep0, ep1, best_blockmode);
-//#endif
-
 	uint weight_quantmethod = best_blockmode.x;
 	uint endpoint_quantmethod = best_blockmode.y;
 	uint weight_range = best_blockmode.z;
 	uint colorquant_index = best_blockmode.w;
 
-	// reference to arm astc encoder "symbolic_to_physical"
-	//uint bytes_of_one_endpoint = 2 * (color_endpoint_mode >> 2) + 2;
-
 	uint blockmode = assemble_blockmode(weight_quantmethod);
-
 	uvec4 ep_ise = endpoint_ise(colorquant_index, ep0, ep1, endpoint_quantmethod);
-
 	uvec4 wt_ise = weight_ise(texels, weight_range - 1, ep0, ep1, weight_quantmethod);
 
-	// assemble to astcblock
 #if HAS_ALPHA
 	uint color_endpoint_mode = CEM_LDR_RGBA_DIRECT;
 #else
 	uint color_endpoint_mode = CEM_LDR_RGB_DIRECT;
 #endif
 	return assemble_block(blockmode, color_endpoint_mode, 1, 0, ep_ise, wt_ise);
-
 }
 
 

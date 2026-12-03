@@ -62,6 +62,17 @@ namespace bccompress
     void toDisplayRgba8(const mango::image::Surface& src, mango::image::Surface& outRgba8,
                         float exposure = 1.0f);
 
+    // SDR bytes are sRGB codes. HDR codecs store linear light.
+    // Decode codes into outFp16 so an SDR picture encoded as BC6H / ASTC HDR
+    // displays at the same brightness as the SDR block.
+    void decodeSrgbToLinearFp16(const mango::image::Surface& srgb,
+                                mango::image::Surface& outFp16);
+
+    // Encode linear light as sRGB codes. Values above 1 clip to white.
+    // An HDR picture encoded with an SDR codec then decodes back to the same light.
+    void encodeLinearToSrgbUnorm(const mango::image::Surface& linear,
+                                 mango::image::Surface& outUnorm);
+
     // Top-left orange square — visible cue that GPU cannot sample the BC format
     // and verification used CPU decompress + RGBA re-upload.
     void markNoHwSampleBadge(mango::image::Surface& rgba8);
