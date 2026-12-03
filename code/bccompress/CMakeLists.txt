@@ -27,6 +27,37 @@ add_executable(bccompress
     src/bc7_compute.hpp
     src/bc7_compute.cpp
     src/bc7_shader.inc
+    src/etc1_compute.hpp
+    src/etc1_compute.cpp
+    src/etc1_shader.inc
+    src/eac_compute.hpp
+    src/eac_compute.cpp
+    src/eac_shader.inc
+    src/etc2_compute.hpp
+    src/etc2_compute.cpp
+    src/etc2_rgb_shader.inc
+    src/etc2_a1_compute.hpp
+    src/etc2_a1_compute.cpp
+    src/etc2_a1_shader.inc
+    src/etc2_rgba_compute.hpp
+    src/etc2_rgba_compute.cpp
+    src/etc2_rgba_shader.inc
+    src/eac_rg_compute.hpp
+    src/eac_rg_compute.cpp
+    src/eac_rg_shader.inc
+    src/astc_niepp_compute.hpp
+    src/astc_niepp_compute.cpp
+    src/astc_niepp_shader.inc
+    src/astc_niepp2_compute.hpp
+    src/astc_niepp2_compute.cpp
+    src/astc_niepp2_shader.inc
+    src/astc_hdr_compute.hpp
+    src/astc_hdr_compute.cpp
+    src/astc_hdr_shader.inc
+    src/astc_arm_compute.hpp
+    src/astc_arm_compute.cpp
+    src/astc_arm_shader.inc
+    src/astc_arm_tables.inc
 )
 
 target_include_directories(bccompress PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -41,4 +72,4 @@ if (MSVC)
     target_compile_options(bccompress PRIVATE /W4 /Zc:__cplusplus /utf-8)
 endif()
 
-message(STATUS "bccompress: TextureEncoder sandbox (CPU BC + BC1/3/4/5/6H/7 compute)")
+message(STATUS "bccompress: TextureEncoder sandbox (BC + ETC1/ETC2/EAC + ASTC compute)")

@@ -12,9 +12,16 @@ namespace bccompress
 
     QualityMetrics compareSurfaces(const Surface& reference, const Surface& candidate)
     {
+        return compareSurfacesChannels(reference, candidate, 4);
+    }
+
+    QualityMetrics compareSurfacesChannels(const Surface& reference, const Surface& candidate,
+                                           int channels)
+    {
         QualityMetrics m;
         if (reference.width != candidate.width || reference.height != candidate.height)
             return m;
+        const int ch = std::clamp(channels, 1, 4);
 
         TemporaryBitmap ref8(reference, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
         TemporaryBitmap cand8(candidate, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
@@ -30,7 +37,7 @@ namespace bccompress
             const u8* b = cand8.address(0, y);
             for (int x = 0; x < w; ++x)
             {
-                for (int c = 0; c < 4; ++c)
+                for (int c = 0; c < ch; ++c)
                 {
                     const double d = (double(a[x * 4 + c]) - double(b[x * 4 + c])) * inv;
                     sum += d * d;
@@ -38,12 +45,35 @@ namespace bccompress
             }
         }
 
-        const double n = double(w) * double(h) * 4.0;
+        const double n = double(w) * double(h) * double(ch);
         m.mse = sum / n;
         m.psnr_db = (m.mse <= 0.0) ? std::numeric_limits<double>::infinity()
                                    : 10.0 * std::log10(1.0 / m.mse);
         m.valid = true;
         return m;
+    }
+
+    void expandChannelsToRgba8(const Surface& src, Surface& outRgba8, int channels)
+    {
+        TemporaryBitmap src8(src, Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+        const int ch = std::clamp(channels, 1, 4);
+        const int w = src8.width;
+        const int h = src8.height;
+        for (int y = 0; y < h; ++y)
+        {
+            const u8* s = src8.address(0, y);
+            u8* d = outRgba8.address(0, y);
+            for (int x = 0; x < w; ++x)
+            {
+                const u8 r = s[x * 4 + 0];
+                const u8 g = (ch >= 2) ? s[x * 4 + 1] : r;
+                const u8 b = (ch >= 3) ? s[x * 4 + 2] : r;
+                d[x * 4 + 0] = r;
+                d[x * 4 + 1] = g;
+                d[x * 4 + 2] = b;
+                d[x * 4 + 3] = 255;
+            }
+        }
     }
 
     QualityMetrics compareSurfacesMsle(const Surface& reference, const Surface& candidate)
@@ -52,7 +82,8 @@ namespace bccompress
         if (reference.width != candidate.width || reference.height != candidate.height)
             return m;
 
-        const Format f32(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
+        // Stay in scene-linear floats (LinearFormat) — matches BC6H/ASTC HDR decode targets.
+        const LinearFormat f32(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
         TemporaryBitmap ref(reference, f32);
         TemporaryBitmap cand(candidate, f32);
 
@@ -67,10 +98,13 @@ namespace bccompress
             const float* b = reinterpret_cast<const float*>(cand.address(0, y));
             for (int x = 0; x < w; ++x)
             {
+                // Narkowicz CalcMSLE: luminance-weighted ||log2((b+1)/(a+1))||^2
                 for (int c = 0; c < 3; ++c)
                 {
                     const double av = std::max(0.0, double(a[x * 4 + c]));
                     const double bv = std::max(0.0, double(b[x * 4 + c]));
+                    if (!std::isfinite(av) || !std::isfinite(bv))
+                        continue;
                     const double d = std::log2((bv + 1.0) / (av + 1.0));
                     const double wgt = (c == 0) ? wr : (c == 1) ? wg : wb;
                     sum += d * d * wgt;
@@ -109,6 +143,21 @@ namespace bccompress
                 d[x * 4 + 3] = 255;
             }
         }
+    }
+
+    QualityMetrics compareSurfacesTonemapPsnr(const Surface& reference, const Surface& candidate,
+                                              float exposure)
+    {
+        if (reference.width != candidate.width || reference.height != candidate.height)
+            return {};
+
+        Bitmap ref8(reference.width, reference.height,
+            Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+        Bitmap cand8(candidate.width, candidate.height,
+            Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+        tonemapToRgba8(reference, ref8, exposure);
+        tonemapToRgba8(candidate, cand8, exposure);
+        return compareSurfaces(ref8, cand8);
     }
 
     void toDisplayRgba8(const Surface& src, Surface& outRgba8, float exposure)
@@ -160,6 +209,36 @@ namespace bccompress
                 for (int c = 0; c < 3; ++c)
                 {
                     const float e = std::abs(float(a[x * 4 + c]) - float(b[x * 4 + c])) * scale;
+                    d[x * 4 + c] = u8(std::min(255.0f, e));
+                }
+                d[x * 4 + 3] = 255;
+            }
+        }
+    }
+
+    void makeAbsDiffHdrRgba8(const Surface& reference, const Surface& candidate,
+                             Surface& outDiff, float scale)
+    {
+        const LinearFormat f32(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
+        TemporaryBitmap ref(reference, f32);
+        TemporaryBitmap cand(candidate, f32);
+
+        const int w = std::min(ref.width, outDiff.width);
+        const int h = std::min(ref.height, outDiff.height);
+        const float s = std::max(scale, 1e-3f);
+
+        for (int y = 0; y < h; ++y)
+        {
+            const float* a = reinterpret_cast<const float*>(ref.address(0, y));
+            const float* b = reinterpret_cast<const float*>(cand.address(0, y));
+            u8* d = outDiff.address(0, y);
+            for (int x = 0; x < w; ++x)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    const float av = std::max(0.0f, a[x * 4 + c]);
+                    const float bv = std::max(0.0f, b[x * 4 + c]);
+                    const float e = std::abs(std::log2((bv + 1.0f) / (av + 1.0f))) * s;
                     d[x * 4 + c] = u8(std::min(255.0f, e));
                 }
                 d[x * 4 + 3] = 255;

@@ -19,10 +19,12 @@
 #include <mango/vulkan/compiler.hpp>
 
 #include "texture_encoder.hpp"
+#include "astc_arm_compute.hpp"
 #include "quality.hpp"
 
 using namespace mango;
 using namespace mango::image;
+using namespace mango::math;
 using namespace mango::vulkan;
 using namespace bccompress;
 
@@ -33,12 +35,14 @@ namespace
     {
         std::string filename;
         std::string format = "bc1";
+        std::string block; // optional WxH for astc_arm
         std::string backend = "auto"; // for --bench / --single
         int effort = 1;
         bool list = false;
         bool bench = false;
         bool single = false;
         bool validate = false;
+        bool sdr = false; // force SDR swapchain (default: prefer HDR)
     };
 
     void gridDims(int count, int& cols, int& rows)
@@ -307,6 +311,12 @@ namespace
         VkDeviceMemory m_ubo_mem = VK_NULL_HANDLE;
         VkSampler m_sampler = VK_NULL_HANDLE;
         float m_exposure = 0.0f;
+        int m_single_view = 1; // 1=compressed 2=original 3=diff
+        bool m_scene_linear = false; // HDR BC6H / ASTC float content
+        SurfaceFormatIntent m_requested_format = SurfaceFormatIntent::HDR;
+
+        std::unique_ptr<Allocator> m_allocator;
+        std::unique_ptr<RenderTarget> m_render_target;
 
         u32 findMemoryType(u32 typeBits, VkMemoryPropertyFlags props) const
         {
@@ -354,14 +364,38 @@ namespace
                 m_compression == TextureCompression::BC6H_UF16 ||
                 m_compression == TextureCompression::BC6H_SF16;
             const bool is_bc7 = m_compression == TextureCompression::BC7_UNORM;
-            const bool skip_cpu_grid = is_bc6h || is_bc7;
+            const bool is_etc1 = m_compression == TextureCompression::ETC1_RGB;
+            const bool is_etc2 =
+                m_compression == TextureCompression::ETC2_RGB ||
+                m_compression == TextureCompression::ETC2_SRGB ||
+                m_compression == TextureCompression::ETC2_RGB_ALPHA1 ||
+                m_compression == TextureCompression::ETC2_SRGB_ALPHA1 ||
+                m_compression == TextureCompression::ETC2_RGBA ||
+                m_compression == TextureCompression::ETC2_SRGB_ALPHA8;
+            const bool is_eac =
+                m_compression == TextureCompression::EAC_R11 ||
+                m_compression == TextureCompression::EAC_SIGNED_R11 ||
+                m_compression == TextureCompression::EAC_RG11 ||
+                m_compression == TextureCompression::EAC_SIGNED_RG11;
+            const bool is_astc =
+                m_single_options.codec == EncodeCodec::AstcArm ||
+                m_single_options.codec == EncodeCodec::AstcNiepp ||
+                m_single_options.codec == EncodeCodec::AstcNiepp2 ||
+                m_single_options.codec == EncodeCodec::AstcHdr ||
+                m_compression == TextureCompression::ASTC_UNORM_4x4 ||
+                m_compression == TextureCompression::ASTC_FLOAT_4x4;
+            // Skip slow/absent CPU in grid (EAC has no mango CPU encode).
+            // ASTC HDR CPU (astcenc) is slow on large HDR — skip like BC6H.
+            // ASTC LDR CPU is fast enough to keep for A/B.
+            const bool skip_cpu_grid = is_bc6h || is_bc7 || is_eac || is_etc2 ||
+                m_single_options.codec == EncodeCodec::AstcHdr;
             const bool has_compute =
                 m_compression == TextureCompression::BC1_UNORM ||
                 m_compression == TextureCompression::BC1_UNORM_ALPHA ||
                 m_compression == TextureCompression::BC3_UNORM ||
                 m_compression == TextureCompression::BC4_UNORM ||
                 m_compression == TextureCompression::BC5_UNORM ||
-                is_bc6h || is_bc7;
+                is_bc6h || is_bc7 || is_etc1 || is_etc2 || is_eac || is_astc;
 
             // BC6H/BC7 CPU (DirectXTex) is minutes on large images — skip in grid.
             if (!skip_cpu_grid)
@@ -413,6 +447,7 @@ namespace
 
                 EncodeOptions opt;
                 opt.compression = m_compression;
+                opt.codec = m_single_options.codec;
                 opt.backend = specs[i].backend;
                 opt.effort = specs[i].effort;
 
@@ -438,7 +473,14 @@ namespace
 
                 Bitmap diffBmp(m_source->width, m_source->height,
                     Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-                makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
+                if (!encoded.decoded_diff_rgba.empty() &&
+                    encoded.decoded_diff_rgba.size() == size_t(diffBmp.width) * size_t(diffBmp.height) * 4)
+                {
+                    std::memcpy(diffBmp.image, encoded.decoded_diff_rgba.data(),
+                        encoded.decoded_diff_rgba.size());
+                }
+                else
+                    makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
 
                 const std::string cap = slotCaption(slot);
                 slot.ready = uploadPreview(slot, decoded, cap);
@@ -483,26 +525,31 @@ namespace
             }
         }
 
-        void recordSwapchainToDst(VkCommandBuffer cmd, VkImage swapchain)
+        OutputTransformOptions currentOutputOptions() const
         {
-            imageBarrier(cmd, swapchain,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-            const VkClearColorValue black = {{ 0.05f, 0.05f, 0.07f, 1.0f }};
-            VkImageSubresourceRange range { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdClearColorImage(cmd, swapchain, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+            const VkSurfaceFormatKHR sf = swapchain().getSurfaceFormat();
+            // Scene-linear HDR sample (single view of BC6H / ASTC float). Grid tiles and
+            // LDR / preview RGBA are display-referred after toDisplayRgba8.
+            if (m_single && m_scene_linear && m_single_view == 1)
+                return defaultOutputOptions(sf);
+            return defaultDisplayOutputOptions(sf);
         }
 
-        void recordSwapchainToPresent(VkCommandBuffer cmd, VkImage swapchain)
+        void recreateRenderTarget(VkExtent2D extent)
         {
-            imageBarrier(cmd, swapchain,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            if (!m_allocator || extent.width == 0 || extent.height == 0)
+                return;
+            m_render_target = std::make_unique<RenderTarget>(RenderTarget::CreateInfo {
+                .device = device(),
+                .allocator = m_allocator.get(),
+                .queue = graphicsQueue(),
+                .queueFamily = graphicsQueueFamilyIndex(),
+                .format = RenderTargetFormat::Float16,
+                .extent = extent,
+            });
         }
 
+        // Blit a display tile into the Float16 working buffer (GENERAL after clear).
         void blitTile(VkCommandBuffer cmd, EncodedTexture& tex, VkImage dst,
                       int x0, int y0, int x1, int y1)
         {
@@ -526,7 +573,7 @@ namespace
                 .dstOffsets = { dstOff, { dstOff.x + int32_t(dstExt.width), dstOff.y + int32_t(dstExt.height), 1 } },
             };
             vkCmdBlitImage(cmd, tex.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+                dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
 
             imageBarrier(cmd, tex.image,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -538,7 +585,7 @@ namespace
         bool presentGrid()
         {
             auto frame = beginDraw();
-            if (!frame)
+            if (!frame || !m_render_target || !(*m_render_target))
                 return false;
 
             VkCommandBuffer cmd = commandBuffer(frame.imageIndex());
@@ -550,14 +597,22 @@ namespace
             };
             vkBeginCommandBuffer(cmd, &begin);
 
-            const VkExtent2D extent = swapchain().getExtent();
-            recordSwapchainToDst(cmd, frame.image());
+            const VkExtent2D extent = m_render_target->extent();
+            m_render_target->clear(cmd, float32x4(0.05f, 0.05f, 0.07f, 1.0f));
+
+            // clear() ends ready for compute; sync for transfer blits into GENERAL.
+            imageBarrier(cmd, m_render_target->image(),
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
 
             if (m_focus >= 0 && m_focus < int(m_slots.size()) && m_slots[size_t(m_focus)].ready)
             {
                 auto& slot = m_slots[size_t(m_focus)];
                 EncodedTexture& tex = (m_show_diff && slot.diff.image) ? slot.diff : slot.display;
-                blitTile(cmd, tex, frame.image(), 0, 0, int(extent.width), int(extent.height));
+                blitTile(cmd, tex, m_render_target->image(), 0, 0, int(extent.width), int(extent.height));
             }
             else
             {
@@ -575,11 +630,18 @@ namespace
                     const int y1 = (row + 1 == m_grid_rows) ? int(extent.height) : y0 + cell_h;
                     EncodedTexture& tex = (m_show_diff && m_slots[i].diff.image)
                         ? m_slots[i].diff : m_slots[i].display;
-                    blitTile(cmd, tex, frame.image(), x0, y0, x1, y1);
+                    blitTile(cmd, tex, m_render_target->image(), x0, y0, x1, y1);
                 }
             }
 
-            recordSwapchainToPresent(cmd, frame.image());
+            // Hand off transfer writes to resolve()'s GENERAL→SHADER_READ barrier.
+            imageBarrier(cmd, m_render_target->image(),
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+            const OutputTransformOptions out = currentOutputOptions();
+            m_render_target->resolve(cmd, swapchain(), frame.imageIndex(), &out);
             vkEndCommandBuffer(cmd);
             frame.submitAndPresent(graphicsQueue(), cmd);
             return true;
@@ -616,12 +678,21 @@ namespace
                 Bitmap decoded(m_source->width, m_source->height,
                     Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
                 std::memcpy(decoded.image, m_encoded.decoded_rgba.data(), m_encoded.decoded_rgba.size());
-                Bitmap refPreview(m_source->width, m_source->height,
-                    Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-                toDisplayRgba8(*m_source, refPreview);
                 Bitmap diffBmp(m_source->width, m_source->height,
                     Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
-                makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
+                if (!m_encoded.decoded_diff_rgba.empty() &&
+                    m_encoded.decoded_diff_rgba.size() == size_t(diffBmp.width) * size_t(diffBmp.height) * 4)
+                {
+                    std::memcpy(diffBmp.image, m_encoded.decoded_diff_rgba.data(),
+                        m_encoded.decoded_diff_rgba.size());
+                }
+                else
+                {
+                    Bitmap refPreview(m_source->width, m_source->height,
+                        Format(32, Format::UNORM, Format::RGBA, 8, 8, 8, 8));
+                    toDisplayRgba8(*m_source, refPreview);
+                    makeAbsDiffRgba8(refPreview, decoded, diffBmp, 8.0f);
+                }
                 m_encoder->uploadRgbaSurface(m_diff, diffBmp);
             }
 
@@ -708,7 +779,8 @@ namespace
             VkPipelineColorBlendStateCreateInfo cb { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba };
             VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
             VkPipelineDynamicStateCreateInfo dyn { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynStates };
-            VkFormat colorFormat = swapchain().getFormat();
+            // Draw into Float16 working buffer; resolve encodes to swapchain (HDR/SDR).
+            VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
             VkPipelineRenderingCreateInfo rendering { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &colorFormat };
             VkGraphicsPipelineCreateInfo gp {
                 .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
@@ -726,54 +798,60 @@ namespace
         void presentSingle()
         {
             auto frame = beginDraw();
-            if (!frame || !m_ready)
+            if (!frame || !m_ready || !m_render_target || !(*m_render_target))
                 return;
             VkCommandBuffer cmd = commandBuffer(frame.imageIndex());
             vkResetCommandBuffer(cmd, 0);
             VkCommandBufferBeginInfo begin { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             vkBeginCommandBuffer(cmd, &begin);
-            const VkExtent2D extent = swapchainExtent();
-            swapchain().transitionImageToColorAttachment(cmd, frame.imageIndex());
-            VkRenderingAttachmentInfo color {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = swapchain().getImageView(frame.imageIndex()),
-                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = { .color = {{ 0.05f, 0.05f, 0.08f, 1.0f }} },
-            };
-            VkRenderingInfo ri {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                .renderArea = { .extent = extent },
-                .layerCount = 1,
-                .colorAttachmentCount = 1,
-                .pColorAttachments = &color,
-            };
-            vkCmdBeginRendering(cmd, &ri);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline);
 
-            const float ia = float(m_encoded.width) / float(m_encoded.height);
-            const float wa = float(extent.width) / float(extent.height);
-            float vpW = float(extent.width), vpH = float(extent.height), vpX = 0, vpY = 0;
-            if (wa > ia) { vpW = float(extent.height) * ia; vpX = (float(extent.width) - vpW) * 0.5f; }
-            else if (wa < ia) { vpH = float(extent.width) / ia; vpY = (float(extent.height) - vpH) * 0.5f; }
-            VkViewport viewport { vpX, vpY, vpW, vpH, 0, 1 };
-            VkRect2D scissor { { int32_t(vpX), int32_t(vpY) }, { u32(std::ceil(vpW)), u32(std::ceil(vpH)) } };
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &scissor);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipe_layout, 0, 1, &m_desc_set, 0, nullptr);
-            VkDeviceSize off = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &m_vbo, &off);
-            vkCmdBindIndexBuffer(cmd, m_ibo, 0, VK_INDEX_TYPE_UINT16);
-            vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
-            vkCmdEndRendering(cmd);
-            swapchain().transitionImageToPresent(cmd, frame.imageIndex());
+            const VkExtent2D extent = m_render_target->extent();
+            {
+                auto colorScope = m_render_target->beginColorAttachmentScope(cmd);
+                VkRenderingAttachmentInfo color {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = m_render_target->view(),
+                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = { .color = {{ 0.05f, 0.05f, 0.08f, 1.0f }} },
+                };
+                VkRenderingInfo ri {
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                    .renderArea = { .extent = extent },
+                    .layerCount = 1,
+                    .colorAttachmentCount = 1,
+                    .pColorAttachments = &color,
+                };
+                vkCmdBeginRendering(cmd, &ri);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline);
+
+                const float ia = float(m_encoded.width) / float(m_encoded.height);
+                const float wa = float(extent.width) / float(extent.height);
+                float vpW = float(extent.width), vpH = float(extent.height), vpX = 0, vpY = 0;
+                if (wa > ia) { vpW = float(extent.height) * ia; vpX = (float(extent.width) - vpW) * 0.5f; }
+                else if (wa < ia) { vpH = float(extent.width) / ia; vpY = (float(extent.height) - vpH) * 0.5f; }
+                VkViewport viewport { vpX, vpY, vpW, vpH, 0, 1 };
+                VkRect2D scissor { { int32_t(vpX), int32_t(vpY) }, { u32(std::ceil(vpW)), u32(std::ceil(vpH)) } };
+                vkCmdSetViewport(cmd, 0, 1, &viewport);
+                vkCmdSetScissor(cmd, 0, 1, &scissor);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipe_layout, 0, 1, &m_desc_set, 0, nullptr);
+                VkDeviceSize off = 0;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &m_vbo, &off);
+                vkCmdBindIndexBuffer(cmd, m_ibo, 0, VK_INDEX_TYPE_UINT16);
+                vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+                vkCmdEndRendering(cmd);
+            }
+
+            const OutputTransformOptions out = currentOutputOptions();
+            m_render_target->resolve(cmd, swapchain(), frame.imageIndex(), &out);
             vkEndCommandBuffer(cmd);
             frame.submitAndPresent(graphicsQueue(), cmd);
         }
 
         void bindSingleView(int mode)
         {
+            m_single_view = mode;
             VkImageView view = m_encoded.view;
             if (mode == 2 && m_original.view) view = m_original.view;
             if (mode == 3 && m_diff.view) view = m_diff.view;
@@ -790,19 +868,32 @@ namespace
         GridWindow(VulkanContext& context, int w, int h,
                    std::unique_ptr<Bitmap> source, u32 compression,
                    std::string titleExtra, bool bench, bool single,
-                   EncodeOptions singleOptions)
-            : VulkanWindow(context, w, h, 0)
+                   EncodeOptions singleOptions, const VulkanDeviceConfig& deviceConfig,
+                   bool sceneLinear)
+            : VulkanWindow(context, w, h, 0, &deviceConfig)
             , m_source(std::move(source))
             , m_compression(compression)
             , m_title_extra(std::move(titleExtra))
             , m_bench(bench)
             , m_single(single || bench)
             , m_single_options(singleOptions)
+            , m_scene_linear(sceneLinear)
+            , m_requested_format(deviceConfig.surfaceFormatIntent)
         {
         }
 
         void onDeviceReady() override
         {
+            logSurfaceFormats(*this, m_requested_format);
+            const VkSurfaceFormatKHR sf = swapchain().getSurfaceFormat();
+            printLine("swapchain: {} | {} ({})",
+                getString(sf.format), getString(sf.colorSpace),
+                isHDR(sf) ? "HDR" : "SDR");
+
+            m_allocator = std::make_unique<Allocator>(
+                instance(), physicalDevice(), device(), VK_API_VERSION_1_3);
+            recreateRenderTarget(swapchainExtent());
+
             m_encoder = new TextureEncoder(physicalDevice(), device(), graphicsQueue(), commandPool());
 
             if (m_single)
@@ -816,10 +907,18 @@ namespace
             updateTitle();
         }
 
+        void onSwapchainResize(VkExtent2D extent) override
+        {
+            recreateRenderTarget(extent);
+        }
+
         ~GridWindow()
         {
             if (device() != VK_NULL_HANDLE)
                 vkDeviceWaitIdle(device());
+
+            m_render_target.reset();
+            m_allocator.reset();
 
             if (m_encoder)
             {
@@ -934,11 +1033,11 @@ namespace
 
     void printCaps(VkPhysicalDevice physical)
     {
-        printLine("format  cpu  compute  sample  vkFormat");
-        printLine("------  ---  -------  ------  --------");
+        printLine("format       cpu  compute  sample  vkFormat");
+        printLine("-----------  ---  -------  ------  --------");
         for (const auto& cap : TextureEncoder::queryAll(physical))
         {
-            printLine("{:6}  {:3}  {:7}  {:6}  {}",
+            printLine("{:11}  {:3}  {:7}  {:6}  {}",
                 cap.name,
                 cap.encode_cpu ? "Y" : "n",
                 cap.encode_compute ? "Y" : "n",
@@ -954,8 +1053,10 @@ int mangoMain(const CommandLine& commands)
     Args args;
 
     commands.usage("[options] <image>");
-    commands.option("--format", "bc1|bc1a|bc2|bc3|bc4|bc5|bc6h|bc7 (default: bc1)",
+    commands.option("--format", "bc1|…|astc_niepp|astc_niepp2|astc_hdr[_4x4]|astc_arm[_WxH]|astc (default: bc1)",
         [&](std::string_view value) { args.format = std::string(value); });
+    commands.option("--block", "ASTC footprint WxH for astc_arm (e.g. 8x8)",
+        [&](std::string_view value) { args.block = std::string(value); });
     commands.option("--backend", "auto|compute|cpu (bench/single only)",
         [&](std::string_view value) { args.backend = std::string(value); });
     commands.option("--effort", "encode effort (bench/single; grid uses e0..e3)",
@@ -968,6 +1069,8 @@ int mangoMain(const CommandLine& commands)
         [&]() { args.single = true; });
     commands.flag("--validate", "enable Vulkan validation",
         [&]() { args.validate = true; });
+    commands.flag("--sdr", "force SDR swapchain (sRGB / Rec.709); default prefers HDR",
+        [&]() { args.sdr = true; });
     commands.positional([&](std::string_view token) { args.filename = std::string(token); });
 
     if (!commands.parse())
@@ -983,6 +1086,20 @@ int mangoMain(const CommandLine& commands)
         printLine("Single:   bccompress --single --backend cpu photo.png");
         printLine("Grid keys: 0=overview  1-N=focus  D=abs-diff  F=fullscreen  ESC=quit");
         return 1;
+    }
+
+    if (!args.block.empty())
+    {
+        int bw = 0, bh = 0;
+        if (std::sscanf(args.block.c_str(), "%dx%d", &bw, &bh) != 2 ||
+            AstcArmCompute::sizeIndex(bw, bh) < 0)
+        {
+            printLine(Print::Error, "Invalid --block '{}' (use e.g. 4x4, 6x6, 8x8).", args.block);
+            return 1;
+        }
+        char name[64];
+        std::snprintf(name, sizeof(name), "astc_arm_%dx%d", bw, bh);
+        args.format = name;
     }
 
     const u32 compression = compressionFromName(args.format);
@@ -1030,10 +1147,15 @@ int mangoMain(const CommandLine& commands)
             return 0;
         }
 
+        VulkanDeviceConfig deviceConfig;
+        applyRecommendedSurfaceFormats(deviceConfig,
+            args.sdr ? SurfaceFormatIntent::SDR : SurfaceFormatIntent::HDR);
+
         VulkanContext context(instance);
 
         EncodeOptions options;
         options.compression = compression;
+        options.codec = codecFromName(args.format);
         options.effort = args.effort;
         if (args.backend == "compute")
             options.backend = EncodeBackend::Compute;
@@ -1060,9 +1182,11 @@ int mangoMain(const CommandLine& commands)
         const Format rgba32f(128, Format::FLOAT32, Format::RGBA, 32, 32, 32, 32);
         const bool bc6h = (compression == TextureCompression::BC6H_UF16 ||
                            compression == TextureCompression::BC6H_SF16);
+        const bool astc_hdr = (compression == TextureCompression::ASTC_FLOAT_4x4);
+        const bool hdr_source = bc6h || astc_hdr;
 
         std::unique_ptr<Bitmap> encodeSource;
-        if (bc6h)
+        if (hdr_source)
         {
             // Keep FP16/FP32 as-is; promote LDR → FP16; demote FP64 → FP32.
             if (native->format.type == Format::FLOAT16)
@@ -1128,15 +1252,35 @@ int mangoMain(const CommandLine& commands)
                 compression == TextureCompression::BC6H_UF16 ||
                 compression == TextureCompression::BC6H_SF16;
             const bool is_bc7 = compression == TextureCompression::BC7_UNORM;
+            const bool is_etc1 = compression == TextureCompression::ETC1_RGB;
+            const bool is_etc2 =
+                compression == TextureCompression::ETC2_RGB ||
+                compression == TextureCompression::ETC2_SRGB ||
+                compression == TextureCompression::ETC2_RGB_ALPHA1 ||
+                compression == TextureCompression::ETC2_SRGB_ALPHA1 ||
+                compression == TextureCompression::ETC2_RGBA ||
+                compression == TextureCompression::ETC2_SRGB_ALPHA8;
+            const bool is_eac =
+                compression == TextureCompression::EAC_R11 ||
+                compression == TextureCompression::EAC_SIGNED_R11 ||
+                compression == TextureCompression::EAC_RG11 ||
+                compression == TextureCompression::EAC_SIGNED_RG11;
+            const bool is_astc = options.codec == EncodeCodec::AstcArm ||
+                options.codec == EncodeCodec::AstcNiepp ||
+                options.codec == EncodeCodec::AstcNiepp2 ||
+                options.codec == EncodeCodec::AstcHdr ||
+                compression == TextureCompression::ASTC_UNORM_4x4 ||
+                compression == TextureCompression::ASTC_FLOAT_4x4;
             const bool has_compute =
                 compression == TextureCompression::BC1_UNORM ||
                 compression == TextureCompression::BC1_UNORM_ALPHA ||
                 compression == TextureCompression::BC3_UNORM ||
                 compression == TextureCompression::BC4_UNORM ||
                 compression == TextureCompression::BC5_UNORM ||
-                is_bc6h || is_bc7;
-            // BC6H/BC7: ORIG + GPU e0..e3 (no CPU). Others with compute: ORIG+CPU+e0..e3.
-            const int tiles = (is_bc6h || is_bc7) ? 5 : (has_compute ? 6 : 2);
+                is_bc6h || is_bc7 || is_etc1 || is_etc2 || is_eac || is_astc;
+            const bool skip_cpu = is_bc6h || is_bc7 || is_eac || is_etc2 ||
+                options.codec == EncodeCodec::AstcHdr;
+            const int tiles = skip_cpu ? 5 : (has_compute ? 6 : 2);
             gridDims(tiles, cols, rows);
         }
         auto [ww, wh] = useSingle
@@ -1144,8 +1288,8 @@ int mangoMain(const CommandLine& commands)
                                   int(std::lround(1280.0 * encodeSource->height / std::max(encodeSource->width, 1))) }
             : windowSizeForGrid(encodeSource->width, encodeSource->height, cols, rows);
 
-        GridWindow window(context, ww, wh, std::move(encodeSource), compression,
-                          title, args.bench, args.single, options);
+        GridWindow window(context, ww, wh, std::move(encodeSource), options.compression,
+                          title, args.bench, args.single, options, deviceConfig, hdr_source);
         if (!window.isDeviceReady())
         {
             printLine(Print::Error, "Vulkan device/swapchain setup failed.");

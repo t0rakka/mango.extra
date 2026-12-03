@@ -30,6 +30,16 @@ namespace bccompress
         Auto,      // prefer compute when available
     };
 
+    // Distinguishes GPU codecs that share a TextureCompression format (ASTC).
+    enum class EncodeCodec
+    {
+        Default = 0,
+        AstcNiepp,
+        AstcNiepp2,
+        AstcArm,
+        AstcHdr,
+    };
+
     enum class DisplayPath
     {
         CompressedSample,   // GPU samples BC/ASTC VkImage directly
@@ -51,6 +61,7 @@ namespace bccompress
         u32 compression = TextureCompression::BC1_UNORM;
         int effort = 1;                 // 0 = fast … higher = quality (CPU/compute)
         EncodeBackend backend = EncodeBackend::Auto; // Auto | Compute | Cpu
+        EncodeCodec codec = EncodeCodec::Default;
         bool allow_display_fallback = true;
     };
 
@@ -91,8 +102,10 @@ namespace bccompress
         u32 height = 0;
         EncodeReport report;
 
-        // CPU-decoded RGBA8 preview (same size as source) for metrics / A/B / diff.
+        // CPU-decoded RGBA8 preview (same size as source) for metrics / A/B.
         std::vector<mango::u8> decoded_rgba;
+        // Optional RGBA8 error heat map (HDR: log2-space; LDR: filled by caller).
+        std::vector<mango::u8> decoded_diff_rgba;
     };
 
     std::string reportCsvHeader();
@@ -129,19 +142,59 @@ namespace bccompress
         class Bc4Compute* m_bc4 = nullptr;
         class Bc6hCompute* m_bc6h = nullptr;
         class Bc7Compute* m_bc7 = nullptr;
+        class Etc1Compute* m_etc1 = nullptr;
+        class EacCompute* m_eac = nullptr;
+        class Etc2Compute* m_etc2 = nullptr;
+        class Etc2A1Compute* m_etc2_a1 = nullptr;
+        class Etc2RgbaCompute* m_etc2_rgba = nullptr;
+        class EacRgCompute* m_eac_rg = nullptr;
+        class AstcNieppCompute* m_astc_niepp = nullptr;
+        class AstcNiepp2Compute* m_astc_niepp2 = nullptr;
+        class AstcArmCompute* m_astc_arm = nullptr;
+        class AstcHdrCompute* m_astc_hdr = nullptr;
         bool m_bc1_tried = false;
         bool m_bc4_tried = false;
         bool m_bc6h_tried = false;
         bool m_bc7_tried = false;
+        bool m_etc1_tried = false;
+        bool m_eac_tried = false;
+        bool m_etc2_tried = false;
+        bool m_etc2_a1_tried = false;
+        bool m_etc2_rgba_tried = false;
+        bool m_eac_rg_tried = false;
+        bool m_astc_niepp_tried = false;
+        bool m_astc_niepp2_tried = false;
+        bool m_astc_arm_tried = false;
+        bool m_astc_hdr_tried = false;
         std::string m_bc1_error;
         std::string m_bc4_error;
         std::string m_bc6h_error;
         std::string m_bc7_error;
+        std::string m_etc1_error;
+        std::string m_eac_error;
+        std::string m_etc2_error;
+        std::string m_etc2_a1_error;
+        std::string m_etc2_rgba_error;
+        std::string m_eac_rg_error;
+        std::string m_astc_niepp_error;
+        std::string m_astc_niepp2_error;
+        std::string m_astc_arm_error;
+        std::string m_astc_hdr_error;
 
         bool ensureBc1Compute();
         bool ensureBc4Compute();
         bool ensureBc6hCompute();
         bool ensureBc7Compute();
+        bool ensureEtc1Compute();
+        bool ensureEacCompute();
+        bool ensureEtc2Compute();
+        bool ensureEtc2A1Compute();
+        bool ensureEtc2RgbaCompute();
+        bool ensureEacRgCompute();
+        bool ensureAstcNieppCompute();
+        bool ensureAstcNiepp2Compute();
+        bool ensureAstcArmCompute();
+        bool ensureAstcHdrCompute();
 
         u32 findMemoryType(u32 typeBits, VkMemoryPropertyFlags props) const;
         void createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -159,5 +212,7 @@ namespace bccompress
     const char* backendName(EncodeBackend backend);
     const char* formatName(u32 compression);
     u32 compressionFromName(std::string_view name);
+    EncodeCodec codecFromName(std::string_view name);
+    const char* formatNameFromOptions(const EncodeOptions& options);
 
 } // namespace bccompress
